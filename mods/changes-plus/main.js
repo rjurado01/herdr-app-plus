@@ -664,6 +664,9 @@ export default class Changes extends View {
     this.textSelection = null;
     this.textDragging = false;
     this.commentOpen = false;
+    this.commentSelection = null;
+    this.commentNotice = null;
+    this.revealComposer = false;
     this.selection = id;
     this.path = selected.path;
     this.scope = selected.scope || "all";
@@ -1844,12 +1847,12 @@ export default class Changes extends View {
       const date = created && !Number.isNaN(created.getTime()) ? created.toLocaleDateString("es-ES") : "";
       const card = v_flex().min_w(0).flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden()
         .bg(t.background).text_color(t.foreground)
-        .child(h_flex().gap(6).items_center().px(8).py(4).bg(t.surface).border_b(1).border_color(t.border)
-          .child(div().flex_1().min_w(0).truncate().font_semibold().tooltip(thread.path).child(thread.path))
-          .when(Boolean(lines), el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted)
+        .child(h_flex().gap(6).items_center().px(8).py(4).bg(t.chrome).border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.muted).tooltip(thread.path).child(thread.path))
+          .when(Boolean(lines), el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.dim)
             .when(Boolean(original), label => label.tooltip("Numeración original del comentario"))
             .child(lines)))
-          .child(this.icon(`pr-open-${thread.id}`, "file", "Abrir diff del archivo", cx => this.pick({ path: thread.path, add: 0, del: 0 }, cx, "pr", thread.id), t)));
+          .child(this.icon(`pr-open-${thread.id}`, "file", "Ver comentario en el diff", cx => this.pick({ path: thread.path, add: 0, del: 0 }, cx, "pr", thread.id), t)));
       if (excerpt) card.child(this.renderPrThreadExcerpt(thread, excerpt, t));
       const body = v_flex().min_w(0).gap(6).p(8);
       const resolveButton = () => div().id(`pr-resolve-${thread.id}`).px(9).py(4).rounded(5).border(1).border_color(t.border).bg(t.surface)
@@ -1869,18 +1872,14 @@ export default class Changes extends View {
       }, canReply && !this.prReplyThread);
       comments.forEach((comment, index) => {
         const reaction = comment.reactionGroups?.find(group => group.content === "THUMBS_UP");
-        const markdown = comment.body || "";
-        const text = TextView.markdown(`pr-comment-${thread.id}-${index}`, markdown).selectable().scrollable(false)
-          .w_full().min_w(0).whitespace_normal().text_size(em(1.05)).text_color(t.foreground);
-        // Fill the line box behind inline code; the native background alone sits at the baseline.
-        for (const [start, end] of inlineCodeRanges(markdown)) text.highlight_range(start, end, t.raised);
+        const blocks = commentBlocks(comment.body, thread.path);
         body.child(v_flex().min_w(0).gap(6).py(3)
         .when(index > 0, el => el.pt(8).border_t(1).border_color(t.border))
         .child(h_flex().gap(6).items_center()
           .child(div().min_w(0).truncate().font_semibold().child(comment.author?.login ?? "usuario eliminado"))
           .when(index === 0 && Boolean(date), el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted).child(date)))
           .when(index === 0 && thread.isOutdated, el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted).child("Desactualizado"))))
-        .child(text)
+        .child(this.renderCommentBlocks(blocks, `pr-comment-${thread.id}-${index}`, t, true))
         .child(h_flex().w_full().justify_end().items_center().gap(6)
         .child(div().id(`pr-like-${comment.id}`).px(9).py(4).rounded(5).border(1).border_color(t.border).bg(reaction?.viewerHasReacted ? t.selected : t.surface).text_color(reaction?.viewerHasReacted ? t.accent : t.foreground)
           .when(!this.prActionBusy, el => el.cursor_pointer().hover(s => s.bg(t.hover)))
@@ -2743,6 +2742,19 @@ export default class Changes extends View {
     }
     this.diffLineHeight = height;
     let displayRows = this.diffDisplayRows(rows, split, height);
+    if (this.revealPrThread && !this.diffLoading && !this.commentBusy && this.diffScroll.height) {
+      const threadId = this.revealPrThread;
+      this.revealPrThread = null;
+      const target = displayRows.find(item => item.thread?.id === threadId)?.thread;
+      if (target) {
+        this.showLineComment(target.anchorIndex, split, target.side === "LEFT" ? "left" : "right", target);
+        // Keep the referenced line and top of the comment visible even for long threads.
+        const top = threadScrollOffset(displayRows, threadId, height);
+        this.diffScroll.top = Math.max(0, top - Math.max(height, this.diffScroll.height / 3));
+      } else {
+        this.commentNotice = "No se encontró la línea de este comentario en el diff.";
+      }
+    }
     if (this.commentOpen && this.commentSelection) {
       const s = this.commentSelection;
       const end = Math.max(s.start, s.end ?? s.start);
@@ -2782,11 +2794,6 @@ export default class Changes extends View {
       const top = displayRows.slice(0, target.itemIndex).reduce((sum, item) => sum + (item.height || height), 0);
       this.diffScroll.top = Math.max(0, top - this.diffScroll.height / 3);
       this.diffSearchReveal = false;
-    }
-    if (this.revealPrThread && !this.diffLoading && this.diffScroll.height) {
-      const top = threadScrollOffset(displayRows, this.revealPrThread, height);
-      if (top !== null) this.diffScroll.top = Math.max(0, top - this.diffScroll.height / 3);
-      this.revealPrThread = null;
     }
     const viewport = div()
       .flex_1()
@@ -2863,11 +2870,18 @@ export default class Changes extends View {
 
   openLineComment(index, split, side, cx, thread = null) {
     if (this.commentBusy) return;
-    const row = split ? this.pairedRows[index]?.[side] : this.rows[index];
-    if (!row || (!row.old && !row.next)) return;
     if (!thread && this.scope === "pr")
       thread = threadAnchors(split ? this.pairedRows : this.rows, this.diffPrThreads ?? [], split, this.prFileExists).get(index)
         ?.find(item => !split || item.side === (side === "left" ? "LEFT" : "RIGHT")) ?? null;
+    if (!this.showLineComment(index, split, side, thread)) return;
+    this.revealComposer = true;
+    this.commentInput.focus();
+    cx.notify();
+  }
+
+  showLineComment(index, split, side, thread) {
+    const row = split ? this.pairedRows[index]?.[side] : this.rows[index];
+    if (!row || (!row.old && !row.next)) return false;
     this.commentSelection = { path: this.path, context: this.context, scope: this.scope,
       layout: "text", split, side, start: index, end: index, excerpt: row.text ?? "" };
     this.commentThread = thread;
@@ -2875,9 +2889,7 @@ export default class Changes extends View {
     this.prepareCommentCode(thread);
     this.commentOpen = true;
     this.commentNotice = null;
-    this.revealComposer = true;
-    this.commentInput.focus();
-    cx.notify();
+    return true;
   }
 
   endTextSelection(cx) {
@@ -3146,14 +3158,25 @@ export default class Changes extends View {
 
   renderCommentBody(thread, comment, index, t) {
     const blocks = this.commentCode?.id === thread.id ? this.commentCode.blocks[index] :
-      commentBlocks(comment.body, this.path).map(block => block.kind === "code" ? { ...block, lines: coloredCode(block) } : block);
+      commentBlocks(comment.body, this.path);
+    return this.renderCommentBlocks(blocks, `inline-pr-${thread.id}-${index}`, t);
+  }
+
+  renderCommentBlocks(blocks, viewId, t, sidebar = false) {
     const body = v_flex().w_full().min_w(0).flex_none().gap(8);
     blocks.forEach((block, part) => {
-      const id = `inline-pr-${thread.id}-${index}-${part}`;
+      const id = `${viewId}-${part}`;
       if (block.kind === "markdown") {
-        body.child(TextView.markdown(id, commentMarkdown(block.text)).selectable().scrollable(false).w_full().min_w(0).whitespace_normal());
+        const markdown = sidebar ? block.text : commentMarkdown(block.text);
+        const text = TextView.markdown(id, markdown).selectable().scrollable(false).w_full().min_w(0).whitespace_normal();
+        if (sidebar) text.text_size(em(1.05)).text_color(t.foreground);
+        for (const [start, end] of inlineCodeRanges(markdown)) text.highlight_range(start, end, t.raised);
+        body.child(text);
         return;
       }
+      const lines = block.lines ?? coloredCode(block);
+      const rowHeight = Math.ceil(em(1.6));
+      const longestLine = lines.reduce((width, row) => Math.max(width, row.text.replace(/\t/g, "    ").length), 0);
       const header = h_flex().px(10).h(28).items_center().gap(8).flex_none().border_b(1).border_color(t.border)
         .child(div().flex_1().text_size(em(0.75)).text_color(t.muted).child(block.label || "texto"));
       header.child(div().id(`${id}-copy`).px(7).py(3).rounded(4).cursor_pointer().text_size(em(0.75))
@@ -3161,19 +3184,19 @@ export default class Changes extends View {
         .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(block.text); }).child("Copiar"));
       const box = v_flex().w_full().min_w(0).flex_none().rounded(5).border_1().border_color(t.border).overflow_hidden().bg(t.surface).child(header);
       const code = v_flex().gap(0).py(8).px(10).flex_none().text_size(em(1))
-        .min_w(Math.max(100, ...block.lines.map(row => row.text.replace(/\t/g, "    ").length * em(0.6) + 24)))
+        .min_w(Math.max(100, longestLine * em(0.6) + 24))
         .when(Boolean(codeFont()), el => el.font_family(codeFont())).track_focus(this.codeFocus)
         .on_mouse_up("left", (_e, cx) => { this.codeDragging = false; cx.stop_propagation(); })
         .on_key_down((event, cx) => {
           if (String(event.key).toLowerCase() === "c" && (event.modifiers?.control || event.modifiers?.platform) && this.codeSelection?.id === id) {
-            const text = selectedText(this.codeSelection, block.lines);
+            const text = selectedText(this.codeSelection, lines);
             if (text) { cx.write_to_clipboard(text); cx.stop_propagation(); }
           }
         });
-      block.lines.forEach((row, line) => {
+      lines.forEach((row, line) => {
         const selection = this.codeSelection?.id === id ? this.codeSelection : null;
         code.child(this.syntaxLine(row, "new", t, t.foreground, selectedOffsets(selection, line, row.text.length), row.tokens)
-          .h(Math.ceil(em(1.6))).w_full().id(`${id}-line-${line}`).cursor_text()
+          .h(rowHeight).w_full().id(`${id}-line-${line}`).cursor_text()
           .on_mouse_down("left", (event, cx) => {
             const offset = columnOffset(row.text, Math.max(0, event.local_position?.x ?? 0) / (this.diffCharWidth || em(0.6)));
             const [start, end] = event.click_count >= 3 ? [0, row.text.length] :
@@ -3189,7 +3212,9 @@ export default class Changes extends View {
             cx.notify();
           }));
       });
-      box.child(div().id(`${id}-scroll`).w_full().min_w(0).overflow_x_scrollbar().child(code));
+      box.child(div().id(`${id}-scroll`).w_full().min_w(0)
+        .when(sidebar, el => el.flex_none().h(lines.length * rowHeight + 16))
+        .overflow_x_scrollbar().child(code));
       body.child(box);
     });
     return body;
