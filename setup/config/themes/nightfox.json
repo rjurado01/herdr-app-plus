@@ -10,6 +10,7 @@
     "#86abdc", "#baa1e2", "#7ad5d6", "#e4e4e5"
   ],
   "colors": {
+    "foreground": "#cdcecf",
     "canvas": "#131a24",
     "chrome": "#131a24",
     "surface": "#212e3f",

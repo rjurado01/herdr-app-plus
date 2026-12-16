@@ -3,22 +3,32 @@
 // Pure Git-output parsing and diff-row transformations live in model.js.
 import { em, codeFont } from "./typography.js";
 import { loadSettings, duration } from "./settings.js";
+import { comparisonBranch } from "./comparison-branch.js";
 import { changedFiles, fileTree, diffRows, splitDiffRows, parseLog, commitFiles, timeAgo, githubRepo } from "./model.js";
 import { highlightDiff } from "./syntax.js";
 import { DiffScroll } from "./diff-scroll.js";
+import { wrapLine, wrappedLineCount, wrappedOffset, cellWidth } from "./diff-wrap.js";
 import { columnOffset, orderedRange, selectedOffsets, selectedText, wordRange } from "./text-selection.js";
 import { commentReference } from "./comment-reference.js";
 import { parseEditorCommand, editorCommand } from "./editor-command.js";
 import { changeShortcut, currentShortcut } from "./shortcut.js";
 import { filterFiles } from "./file-filter.js";
+import { readReview, reviewKey, isReviewed, setReviewed, DEFAULT_TEST_PATTERN, testMatcher, visibleReviewFiles, limitedReviewRows, commentCounts } from "./review-state.js";
+import { inlinePrThread, threadAnchors, threadScrollOffset, applyResolvedThreads, prCommentRequest, editableLastComment, thumbsUp, canResolveThread, reviewActionRequest, reviewActionResult, prThreadExcerpt } from "./pr-inline.js";
+import { commentAgentsInSpace, commentCoreStatus, commentLocation } from "./comment-ui.js";
+import { commentBlocks, coloredCode, commentMarkdown, inlineCodeRanges } from "./comment-code.js";
 import { View, div, svg } from "gpui-kit";
 import {
   v_flex,
   h_flex,
+  InputState,
+  Input,
   TextareaState,
   Textarea,
   TextView,
   Popover,
+  Radio,
+  RadioGroup,
 } from "gpui-base";
 import {
   spaces,
@@ -59,6 +69,7 @@ const READ_ONLY_GIT_OPTIONS = [
   "diff.autoRefreshIndex=false",
 ];
 const MAX_FILES = 1000;
+const MAX_REVIEW_ROWS = 150;
 const MAX_DIFF_LINES = 1500;
 const MAX_LINE_LENGTH = 4000;
 const CONTEXT_POLL_MS = 300;
@@ -71,6 +82,8 @@ const DEFAULT_SETTINGS = {
   limits: { files: 1000, diff_lines: 1500, line_length: 4000, commits_per_page: 50 },
   default: { view: "tree", diff: "inline" },
   editor: { type: "nvim", command: '["code", "--goto", "{archivo}:{linea}"]' },
+  review: { test_pattern: DEFAULT_TEST_PATTERN },
+  comments: { focus_agent_after_send: true },
 };
 const LOG_FORMAT = "--format=%H%x00%h%x00%an%x00%ae%x00%at%x00%s%x00%b%x1e";
 
@@ -109,13 +122,19 @@ export default class Changes extends View {
     this.source = props()?.source ?? _props?.source;
     this.restoreDiffSelection(_props);
     this.settings = DEFAULT_SETTINGS;
+    this.prEditInput = TextareaState.new({ placeholder: "Editar comentario en GitHub…", rows: 6 });
+    this.prEditInput.on("change", (_e, cx) => cx.notify());
+    this.prReplyInput = TextareaState.new({ placeholder: "Responder en GitHub…", rows: 3 });
+    this.prReplyInput.on("change", (_e, cx) => cx.notify());
     this.view = localStorage.getItem("changes-plus.view") === "flat" ? "flat" : "tree";
     // Optional Better Tabs integration: an icon for the diff tab.
     setShared("mod-icons", {
       ...(shared("mod-icons") ?? {}),
       "changes-plus": "mods/changes-plus/file.svg",
     });
-    this.tab = ["commits", "comments"].includes(localStorage.getItem("changes-plus.tab")) ? localStorage.getItem("changes-plus.tab") : "changes";
+    this.tab = ["commits", "comments", "review"].includes(localStorage.getItem("changes-plus.tab")) ? localStorage.getItem("changes-plus.tab") : "changes";
+    this.reviewToken = 0;
+    this.review = null;
     this.prToken = 0;
     this.prLoading = false;
     this.pr = null;
@@ -150,7 +169,7 @@ export default class Changes extends View {
     this.input = TextareaState.new({ placeholder: "Commit message…", rows: 4 });
     this.fileFilter = TextareaState.new({ placeholder: "Filter files…", rows: 1 });
     this.fileFilter.on("change", (_e, cx) => cx.notify());
-    this.commentInput = TextareaState.new({ placeholder: "Comentario para OpenCode…", rows: 3 });
+    this.commentInput = TextareaState.new({ placeholder: "Comentario para el agente…", rows: 3 });
     this.commentInput.set_auto_grow(3, 40);
     this.commentInputHeight = 64;
     this.commentInput.on("change", (_e, cx) => cx.notify());
@@ -160,6 +179,22 @@ export default class Changes extends View {
       }
     });
     this.diffFocus = cx.focus_handle();
+    this.codeFocus = cx.focus_handle();
+    this.diffSearch = InputState.new({ placeholder: "Buscar en el diff…" });
+    this.diffSearchOpen = false;
+    this.diffSearchFocused = false;
+    this.diffSearchIndex = 0;
+    this.diffSearchReveal = false;
+    this.diffSearch.on("change", (_e, cx) => {
+      this.diffSearchIndex = 0;
+      this.diffSearchReveal = true;
+      cx.notify();
+    });
+    this.diffSearch.on("submit", (event, cx) => {
+      this.moveDiffSearch(event?.shift ? -1 : 1, cx);
+    });
+    this.diffSearch.on("focus", () => { this.diffSearchFocused = true; });
+    this.diffSearch.on("blur", () => { this.diffSearchFocused = false; });
     this.commentOpen = false;
     this.commentSelection = null;
     this.diffScroll = new DiffScroll();
@@ -178,6 +213,11 @@ export default class Changes extends View {
     this.editorCommandInput.on("change", (_e, cx) => cx.notify());
     this.shortcutInput = TextareaState.new({ placeholder: "alt-g", rows: 1 });
     this.shortcutInput.on("change", (_e, cx) => cx.notify());
+    this.testPatternInput = TextareaState.new({ placeholder: "Expresión regular para rutas de tests", rows: 3 });
+    this.testPatternInput.on("change", (_e, cx) => cx.notify());
+    this.comparisonBranchInput = TextareaState.new({ placeholder: "Automática (ej. origin/develop)", rows: 1 });
+    this.comparisonBranchInput.on("change", (_e, cx) => cx.notify());
+    this.comparisonBranchOpen = false;
     this.input.on("change", (_e, cx) => {
       this.message = this.input.value();
       this.messageRevision++;
@@ -247,7 +287,7 @@ export default class Changes extends View {
         localStorage.setItem("changes-plus.diff-layout", style);
         cx.notify();
       }
-      if (this.contextKey() !== this.context) this.refresh(cx);
+      if (this.contextKey() !== this.context || this.comparisonContextKey() !== this.comparisonContext) this.refresh(cx);
       if (this.mode === "diff") this.syncSelection(cx);
       const reload = shared("changes-plus.reload");
       if (
@@ -295,6 +335,11 @@ export default class Changes extends View {
     return JSON.stringify(this.location());
   }
 
+  comparisonContextKey() {
+    const space = this.mode === "sidebar" ? spaces().find(s => s.active)?.id : null;
+    return JSON.stringify([space, space ? (shared("changes-plus.comparison-branches") ?? {})[space] ?? "" : ""]);
+  }
+
   currentSelection() {
     return this.mode === "diff"
       ? ((shared("changes-plus.diff-tabs") ?? {})[this.diffSpace]?.selection ??
@@ -316,6 +361,8 @@ export default class Changes extends View {
     if (this.loading || this.busy) return;
     const { cwd, on } = this.location();
     const context = this.contextKey();
+    const comparisonContext = this.comparisonContextKey();
+    this.comparisonContext = comparisonContext;
     // Clear every repository-specific field before loading the new context.
     // Incrementing diffToken invalidates previews still in flight.
     if (context !== this.context) {
@@ -323,6 +370,15 @@ export default class Changes extends View {
       this.root = null;
       this.files = [];
       this.committed = null;
+      this.committedOpen = false;
+      this.committedToken = (this.committedToken || 0) + 1;
+      this.committedLoading = false;
+      this.comparisonBranchOpen = false;
+      this.reviewToken++;
+      this.review = null;
+      this.reviewLoading = false;
+      this.reviewError = null;
+      this.reviewNotice = null;
       this.path = null;
       this.rows = [];
       this.closed = new Set();
@@ -343,6 +399,7 @@ export default class Changes extends View {
       this.prToken++;
       this.pr = null; this.prThreads = []; this.prError = null; this.prLoading = false;
       this.prActionBusy = false; this.prActionError = null;
+      this.prReplyThread = null; this.prReplyInput.set_value("");
       this.repo = null;
     }
     if (!cwd) return;
@@ -396,12 +453,19 @@ export default class Changes extends View {
         this.files = files.slice(0, this.settings.limits.files || MAX_FILES);
         this.error = null;
         if (this.mode === "sidebar") {
-          const committed = await this.readCommitted(git);
-          if (context !== this.contextKey()) return;
-          this.committed = committed;
+          if (this.committedOpen) this.loadCommitted(cx);
+          const branch = this.review ? await git(["symbolic-ref", "--short", "HEAD"]) : null;
+          if (context !== this.contextKey() || comparisonContext !== this.comparisonContextKey()) return;
+          if (branch && branch.stdout.trim() !== this.review?.branch) {
+            this.reviewToken++;
+            this.review = null;
+            this.reviewLoading = false;
+            this.reviewError = null;
+          }
         }
         this.watch(root, cx);
         if (this.mode === "sidebar" && this.tab === "commits") this.loadCommits(cx);
+        if (this.mode === "sidebar" && this.tab === "review" && !this.review && !this.reviewLoading && !this.reviewError) this.loadReview(cx);
         if (this.mode === "sidebar" && this.tab === "comments" && !this.pr && !this.prLoading && !this.prError) this.loadPullRequest(cx);
         if (this.mode === "diff") {
           this.syncSelection(cx);
@@ -432,27 +496,44 @@ export default class Changes extends View {
   }
   // ── Files committed on this branch ────────────────────────────────────────
 
+  loadCommitted(cx) {
+    if (!this.root || !this.committedOpen || this.committedLoading) return;
+    const root = this.root, on = this.on, context = this.contextKey(), comparison = this.comparisonContextKey();
+    const token = this.committedToken = (this.committedToken || 0) + 1;
+    this.committedLoading = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const committed = await this.readCommitted(args => this.git(args, root, on));
+        if (token === this.committedToken && this.committedOpen && context === this.contextKey() && comparison === this.comparisonContextKey())
+          this.committed = committed;
+      } finally {
+        if (token === this.committedToken) {
+          this.committedLoading = false;
+          cx.notify();
+          if (this.committedOpen && context === this.contextKey() && comparison !== this.comparisonContextKey()) this.loadCommitted(cx);
+        }
+      }
+    });
+  }
+
   // What this branch adds over the remote's default branch, or over its upstream
   // when the clone never recorded a default. On the default branch itself that
   // is what is not pushed yet. Null when there is nothing to compare with. These
   // read the last fetch and never fetch.
   async readCommitted(git) {
     try {
-      const upstream = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
-      const tracked = upstream.code === 0 ? upstream.stdout.trim() : null;
-      const remote = tracked?.split("/")[0] ?? "origin";
-      const fallback = tracked ? { ref: "@{u}", name: tracked } : null;
-      const remoteHead = await git(["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`]);
-      const against =
-        remoteHead.code === 0 && remoteHead.stdout.trim()
-          ? { ref: `refs/remotes/${remote}/HEAD`, name: remoteHead.stdout.trim() }
-          : fallback;
+      const space = spaces().find(s => s.active)?.id;
+      const configured = space ? (shared("changes-plus.comparison-branches") ?? {})[space] ?? "" : "";
+      const against = await comparisonBranch(git, configured);
       if (!against) return null;
+      if (against.error) return { error: against.error };
       const base = await git(["merge-base", "HEAD", against.ref]);
       const head = await git(["rev-parse", "--verify", "HEAD"]);
-      if (base.code !== 0 || head.code !== 0) return null;
+      if (base.code !== 0 || head.code !== 0)
+        return String(configured).trim() ? { error: `No se puede comparar con ${against.name}: no hay un ancestro común disponible.` } : null;
       const from = base.stdout.trim();
-      const key = `${from}:${head.stdout.trim()}`;
+      const key = `${against.name}:${from}:${head.stdout.trim()}`;
       // Polled with the status, and only a new commit or fetch can change it.
       if (this.committed?.key === key) return this.committed;
       const diff = (flag) =>
@@ -475,7 +556,7 @@ export default class Changes extends View {
 
   // ── File selection and reusable diff tabs ─────────────────────────────────
 
-  pick(file, cx, scope = "all") {
+  pick(file, cx, scope = "all", threadId = null) {
     const space = spaces().find((s) => s.active);
     if (!space) return;
     const selected = {
@@ -497,11 +578,16 @@ export default class Changes extends View {
       selected.file = file;
     }
     if (scope === "pr") {
-      if (!this.pr?.baseRefOid || !this.pr?.headRefOid) return;
-      selected.commit = { base: this.pr.baseRefOid, hash: this.pr.headRefOid, name: `PR #${this.pr.number}` };
-      selected.prThreads = this.prThreads.filter(thread => thread.path === file.path && !thread.isResolved && !thread.isOutdated && thread.line && ["LEFT", "RIGHT"].includes(thread.diffSide))
-        .map(thread => ({ id: thread.id, line: thread.line, side: thread.diffSide, comments: (thread.comments?.nodes ?? []).map(comment => { const body = String(comment.body ?? ""); return { author: comment.author?.login ?? "usuario eliminado", body: body.length > 20000 ? body.slice(0, 20000) + "\n\n[Comentario truncado; consulta PR Comments.]" : body }; }) }));
+      const review = file.reviewKey && file.reviewKey === this.review?.key ? this.review : null;
+      const pr = review?.pr ?? this.pr;
+      if (!pr?.baseRefOid || !pr?.headRefOid) return;
+      selected.commit = { base: review?.base ?? pr.baseRefOid, hash: pr.headRefOid, name: `PR #${pr.number}` };
+      selected.prInfo = { id: pr.id, url: pr.url, headRefOid: pr.headRefOid };
+      if (review) selected.review = { key: review.key, file };
+      selected.prThreads = applyResolvedThreads(review?.threads ?? (this.pr?.id === pr.id && this.pr.headRefOid === pr.headRefOid ? this.prThreads : []), shared("changes-plus.resolved-threads")).filter(thread => thread.path === file.path && (thread.line || thread.originalLine))
+        .map(inlinePrThread);
       selected.file = file;
+      if (threadId) selected.threadId = threadId;
     }
     const entries = shared("changes-plus.diff-tabs") ?? {};
     const old = entries[space.id];
@@ -583,7 +669,15 @@ export default class Changes extends View {
     this.scope = selected.scope || "all";
     this.commitRef = selected.commit ?? null;
     this.commitFile = selected.file ?? null;
+    this.reviewSelection = selected.review ?? null;
     this.diffPrThreads = selected.scope === "pr" ? (selected.prThreads ?? []) : [];
+    this.revealPrThread = selected.scope === "pr" ? selected.threadId : null;
+    this.diffPrInfo = selected.prInfo ?? null;
+    this.releaseCommentCode();
+    this.commentThread = null;
+    this.prEdit = null;
+    this.prWholeFile = false;
+    this.prFileExists = this.commitFile?.status !== "D";
     this.openPrThread = null;
     this.rows = [];
     this.note = null;
@@ -637,6 +731,12 @@ export default class Changes extends View {
     cx.spawn(async (cx) => {
       try {
         let lines;
+        let wholeFile = false;
+        let fileExists = file.status !== "D";
+        if (scope === "pr" && this.diffPrThreads.some(thread => thread.outdated)) {
+          const exists = await this.git(["cat-file", "-e", `${commit.hash}:${path}`], root, on);
+          fileExists = exists.code === 0;
+        }
         // Untracked files (and all-changes previews before the first commit)
         // have no HEAD version to diff against. Build an all-additions hunk.
         if (file.fresh || (!hasHead && file.status === "A" && scope === "all")) {
@@ -692,10 +792,20 @@ export default class Changes extends View {
                     ? "Binary file changed"
                     : "No text diff available (mode-only or submodule change)",
                 ]
-              : all.slice(first);
+               : all.slice(first);
+          if (scope === "pr" && first < 0 && fileExists && this.diffPrThreads.some(thread => thread.outdated)) {
+            const content = await this.git(["show", `${commit.hash}:${path}`], root, on);
+            if (content.code === 0 && !content.stdout.includes("\0")) {
+              const text = content.stdout.replace(/\n$/, "").split("\n");
+              lines = [`@@ -1,${text.length} +1,${text.length} @@`, ...text.map(line => ` ${line}`)];
+              wholeFile = true;
+            }
+          }
         }
         // A later click or repository switch may have overtaken this request.
         if (token !== this.diffToken || context !== this.contextKey()) return;
+        this.prWholeFile = wholeFile;
+        this.prFileExists = fileExists;
         const maxLines = this.settings.limits.diff_lines || MAX_DIFF_LINES;
         const maxLength = this.settings.limits.line_length || MAX_LINE_LENGTH;
         this.truncated =
@@ -947,7 +1057,93 @@ export default class Changes extends View {
     localStorage.setItem("changes-plus.tab", tab);
     if (tab === "commits" && !this.commits.length) this.loadCommits(cx);
     if (tab === "comments" && !this.pr && !this.prError && !this.prLoading) this.loadPullRequest(cx);
+    if (tab === "review" && !this.review && !this.reviewLoading) this.loadReview(cx);
     cx.notify();
+  }
+
+  loadReview(cx) {
+    if (!this.root || this.reviewLoading) return;
+    const context = this.context, root = this.root, on = this.on, token = ++this.reviewToken;
+    const git = args => this.git(args, root, on);
+    this.reviewLoading = true;
+    this.reviewError = null;
+    this.reviewNotice = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const branch = await git(["symbolic-ref", "--short", "HEAD"]);
+        const result = await exec("gh", ["pr", "view", "--json", "id,number,title,url,state,baseRefOid,headRefOid,baseRefName,headRefName"], { cwd: root, on });
+        if (result.code !== 0) throw new Error((result.stderr || "No se pudo consultar el PR.").trim());
+        const pr = JSON.parse(result.stdout);
+        if (pr.state !== "OPEN") throw new Error("La rama actual no tiene un pull request abierto.");
+        const { base, files: metadata } = await readReview(git, pr);
+        let threads = [], commentsError = null;
+        try { threads = await this.readPrThreads(pr, root, on); }
+        catch (error) { commentsError = String(error?.message ?? error); }
+        // Keep outdated discussions accessible even when their file left the diff.
+        const paths = new Set(metadata.map(file => file.path));
+        for (const path of new Set(threads.filter(thread => thread.isOutdated).map(thread => thread.path))) {
+          if (!path || paths.has(path) || metadata.length >= (this.settings.limits.files || MAX_FILES)) continue;
+          const tree = await git(["--literal-pathspecs", "ls-tree", "-z", pr.headRefOid, "--", path]);
+          if (tree.code === 0 && tree.stdout && !tree.stdout.startsWith("040000")) {
+            metadata.push({ path, status: "C", add: 0, del: 0, fingerprint: `context:${tree.stdout}`, contextOnly: true });
+            paths.add(path);
+          }
+        }
+        const counts = commentCounts(threads);
+        const currentBranch = await git(["symbolic-ref", "--short", "HEAD"]);
+        if (branch.code !== 0 || currentBranch.stdout !== branch.stdout)
+          throw new Error("La rama ha cambiado durante la carga. Vuelve a refrescar.");
+        const key = reviewKey(root, on, pr);
+        const files = metadata.map(file => ({ ...file, comments: counts.get(file.path) ?? 0, reviewKey: key }));
+        if (token !== this.reviewToken || context !== this.contextKey()) return;
+        this.review = { pr, key, base, threads, commentsError, branch: branch.stdout.trim(), total: files.length, files: files.slice(0, this.settings.limits.files || MAX_FILES) };
+      } catch (error) {
+        if (token === this.reviewToken && context === this.contextKey()) {
+          this.review = null;
+          this.reviewError = String(error?.message ?? error);
+        }
+      } finally {
+        if (token === this.reviewToken) { this.reviewLoading = false; cx.notify(); }
+      }
+    });
+  }
+
+  fileReviewed(key, file) {
+    return isReviewed(shared("changes-plus.reviews") ?? {}, key, file);
+  }
+
+  toggleReviewed(key, file, cx) {
+    const state = shared("changes-plus.reviews") ?? {};
+    setShared("changes-plus.reviews", setReviewed(state, key, file, !isReviewed(state, key, file)));
+    cx.notify();
+  }
+
+  reviewButton(key, file, cxId, t, disabled = false) {
+    const reviewed = this.fileReviewed(key, file);
+    return this.icon(cxId, reviewed ? "reviewed" : "review",
+      reviewed ? "Marcar como pendiente" : "Marcar como revisado",
+      cx => this.toggleReviewed(key, file, cx), t, reviewed, disabled, 22);
+  }
+
+  async readPrThreads(pr, root, on) {
+    const pending = shared("changes-plus.resolved-threads") ?? {};
+    const query = `query($id: ID!, $endCursor: String) { node(id: $id) { ... on PullRequest { reviewThreads(first: 50, after: $endCursor) { nodes { id path line originalLine originalStartLine diffSide startDiffSide isResolved isOutdated viewerCanResolve comments(first: 50) { totalCount nodes { id databaseId viewerDidAuthor viewerCanUpdate author { login } body diffHunk createdAt reactionGroups { content viewerHasReacted users { totalCount } } } } } pageInfo { hasNextPage endCursor } } } } }`;
+    const result = await exec("gh", ["api", "graphql", "--paginate", "--slurp", "-f", `query=${query}`, "-f", `id=${pr.id}`], { cwd: root, on });
+    if (result.code !== 0) throw new Error((result.stderr || "No se pudieron leer los comentarios").trim());
+    const pages = JSON.parse(result.stdout);
+    if (!Array.isArray(pages) || pages.some(p => p.errors || !p.data?.node?.reviewThreads)) throw new Error("GitHub devolvió una respuesta de hilos incompleta.");
+    const threads = pages.flatMap(p => p.data.node.reviewThreads.nodes);
+    const resolved = { ...(shared("changes-plus.resolved-threads") ?? {}) };
+    let changed = false;
+    for (const thread of threads) {
+      if (resolved[thread.id]?.revision === pending[thread.id]?.revision) {
+        resolved[thread.id] = { value: thread.isResolved, revision: `${Date.now()}-${Math.random()}` };
+        changed = true;
+      }
+    }
+    if (changed) setShared("changes-plus.resolved-threads", resolved);
+    return threads;
   }
 
   loadPullRequest(cx) {
@@ -961,14 +1157,10 @@ export default class Changes extends View {
         if (result.code !== 0) throw new Error((result.stderr || "No se pudo consultar el PR").trim());
         const pr = JSON.parse(result.stdout);
         if (pr.state !== "OPEN") throw new Error("La rama actual no tiene un pull request abierto.");
-        const query = `query($id: ID!, $endCursor: String) { node(id: $id) { ... on PullRequest { reviewThreads(first: 50, after: $endCursor) { nodes { id path line originalLine diffSide isResolved isOutdated viewerCanResolve comments(first: 50) { totalCount nodes { id author { login } body createdAt reactionGroups { content viewerHasReacted users { totalCount } } } } } pageInfo { hasNextPage endCursor } } } } }`;
-        const threads = await exec("gh", ["api", "graphql", "--paginate", "--slurp", "-f", `query=${query}`, "-f", `id=${pr.id}`], { cwd: root, on });
-        if (threads.code !== 0) throw new Error((threads.stderr || "No se pudieron leer los comentarios").trim());
-        const pages = JSON.parse(threads.stdout);
-        if (!Array.isArray(pages) || pages.some(p => p.errors || !p.data?.node?.reviewThreads)) throw new Error("GitHub devolvió una respuesta de hilos incompleta.");
+        const threads = await this.readPrThreads(pr, root, on);
         if (token !== this.prToken || context !== this.contextKey()) return;
         this.pr = pr;
-        this.prThreads = pages.flatMap(p => p.data.node.reviewThreads.nodes);
+        this.prThreads = threads;
       } catch (e) {
         if (token !== this.prToken || context !== this.contextKey()) return;
         const error = String(e?.message ?? e);
@@ -979,29 +1171,84 @@ export default class Changes extends View {
     });
   }
 
-  prAction(cx, kind, thread, comment = null) {
-    if (this.prActionBusy || this.prLoading) return;
+  prAction(cx, kind, thread, comment = null, inline = false) {
+    if (!this.root || this.prActionBusy || this.prLoading ||
+        (inline && (this.scope !== "pr" || this.commentBusy || this.commentThread !== thread))) return;
+    const request = reviewActionRequest(kind, inline ? thread : { ...thread, comments: thread.comments?.nodes }, comment);
+    if (!request) return;
     const context = this.context, token = this.prToken, root = this.root, on = this.on;
-    const reaction = comment?.reactionGroups?.find(group => group.content === "THUMBS_UP");
-    const operation = kind === "resolve" ? "resolveReviewThread" : reaction?.viewerHasReacted ? "removeReaction" : "addReaction";
-    const query = kind === "resolve"
-      ? `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }`
-      : `mutation($id: ID!) { ${operation}(input: {subjectId: $id, content: THUMBS_UP}) { subject { ... on PullRequestReviewComment { id reactionGroups { content viewerHasReacted users { totalCount } } } } } }`;
-    this.prActionBusy = true; this.prActionError = null;
+    const diffSelection = this.selection;
+    const current = () => token === this.prToken && context === this.contextKey()
+      && (!inline || diffSelection === this.selection);
+    if (inline) {
+      this.commentBusy = true;
+      this.commentNotice = null;
+    } else {
+      this.prActionBusy = true;
+      this.prActionError = null;
+    }
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "-f", `id=${kind === "resolve" ? thread.id : comment.id}`], { cwd: root, on });
+        const result = await exec("gh", ["api", "graphql", "-f", `query=${request.query}`, "-f", `id=${request.id}`], { cwd: root, on });
         if (result.code !== 0) throw new Error((result.stderr || "No se pudo actualizar GitHub").trim());
-        const data = JSON.parse(result.stdout);
-        if (data.errors?.length) throw new Error(data.errors.map(error => error.message).join("; "));
-        const updated = kind === "resolve" ? data.data?.[operation]?.thread : data.data?.[operation]?.subject;
-        if (!updated || updated.id !== (kind === "resolve" ? thread.id : comment.id) || (kind === "resolve" ? updated.isResolved !== true : !Array.isArray(updated.reactionGroups))) throw new Error("GitHub devolvió una respuesta incompleta.");
-        if (token !== this.prToken || context !== this.contextKey()) return;
-        if (kind === "resolve") thread.isResolved = true;
-        else comment.reactionGroups = updated.reactionGroups;
+        const updated = reviewActionResult(request, JSON.parse(result.stdout));
+        if (kind === "resolve") {
+          setShared("changes-plus.resolved-threads", { ...(shared("changes-plus.resolved-threads") ?? {}), [thread.id]: { value: true, revision: `${Date.now()}-${Math.random()}` } });
+          if (!current()) return;
+          thread.isResolved = true;
+          if (inline) {
+            // Anchors are shallow copies; update the underlying thread too.
+            const source = this.diffPrThreads.find(item => item.id === thread.id);
+            if (source) source.isResolved = true;
+            if (this.commentThread === thread) { this.commentOpen = false; this.commentThread = null; }
+          }
+        } else if (current()) comment.reactionGroups = updated.reactionGroups;
       } catch (error) {
-        if (token === this.prToken && context === this.contextKey()) this.prActionError = String(error?.message ?? error);
+        if (current() && (!inline || this.commentThread === thread)) {
+          const message = String(error?.message ?? error);
+          if (inline) this.commentNotice = `No se pudo confirmar en GitHub: ${message}`;
+          else this.prActionError = message;
+        }
+      } finally {
+        if (inline) { this.commentBusy = false; cx.notify(); }
+        else if (token === this.prToken) { this.prActionBusy = false; cx.notify(); }
+      }
+    });
+  }
+
+  replyToPrThread(cx, thread) {
+    if (!this.root || !this.pr || this.prLoading || this.prActionBusy || this.prReplyThread !== thread.id) return;
+    const body = this.prReplyInput.value().trim();
+    if (!body) return;
+    const pr = this.pr, root = this.root, on = this.on, context = this.context, token = this.prToken;
+    let args;
+    try { args = prCommentRequest(pr, thread.path, body, null, { replyId: thread.comments?.nodes?.[0]?.databaseId }); }
+    catch (error) { this.prActionError = String(error.message); cx.notify(); return; }
+    const current = () => token === this.prToken && context === this.contextKey() && this.pr?.id === pr.id;
+    this.prActionBusy = true; this.prActionError = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const state = await exec("gh", ["pr", "view", pr.url, "--json", "state"], { cwd: root, on });
+        if (state.code !== 0 || JSON.parse(state.stdout).state !== "OPEN") throw new Error("No se pudo confirmar que el PR siga abierto.");
+        if (!current()) return;
+        const result = await exec("gh", args, { cwd: root, on });
+        if (result.code !== 0) throw new Error(result.stderr || "Publicación no confirmada.");
+        if (!current()) return;
+        let created;
+        try { created = JSON.parse(result.stdout); } catch { /* Refresh retrieves the published reply. */ }
+        this.prReplyInput.set_value(""); this.prReplyThread = null;
+        if (created?.node_id) {
+          thread.comments.nodes.push({ id: created.node_id, databaseId: created.id, body: created.body ?? body,
+            author: { login: created.user?.login ?? "Tú" }, createdAt: created.created_at });
+          thread.comments.totalCount++;
+        }
+        try {
+          const threads = await this.readPrThreads(pr, root, on);
+          if (current()) this.prThreads = threads;
+        } catch { if (current()) this.prActionError = "Respuesta publicada. Refresca PR Comments para actualizar el hilo."; }
+      } catch (error) {
+        if (current()) this.prActionError = `No se pudo confirmar la respuesta: ${String(error.message)}. Comprueba GitHub antes de reintentar.`;
       } finally {
         if (token === this.prToken) { this.prActionBusy = false; cx.notify(); }
       }
@@ -1179,12 +1426,12 @@ export default class Changes extends View {
       .child(svg(`mods/changes-plus/${asset}.svg`).size(size <= 22 ? 12 : 14));
   }
 
-  // One 12px slot per ancestor level, each with a faint guide line under its chevron.
+  // Keep the guide spacing independent of the gap between each row's controls.
   guides(depth, height, t) {
-    const slots = [];
+    const guides = h_flex().flex_none().gap(6);
     for (let level = 0; level < depth; level++)
-      slots.push(div().w(12).h(height).flex_none().child(div().w(1).h_full().ml(5).bg(t.border)));
-    return slots;
+      guides.child(div().w(12).h(height).flex_none().child(div().w(1).h_full().ml(5).bg(t.border)));
+    return guides;
   }
 
   fileRow(file, depth, t, scope = "all") {
@@ -1194,7 +1441,7 @@ export default class Changes extends View {
     const selected = this.currentSelection();
     return h_flex()
       .id(`change-${scope}-${file.path}`)
-      .h(30)
+      .h(flat && parts.length > 0 ? 44 : 30)
       .flex_none()
       .pl(8)
       .pr(8)
@@ -1211,14 +1458,17 @@ export default class Changes extends View {
       .hover((s) => s.bg(t.hover))
       .tooltip(file.path)
       .on_click((_e, cx) => this.pick(file, cx, scope))
-      .children(this.guides(depth, 30, t))
+      .when(depth > 0, el => el.child(this.guides(depth, 30, t)))
       .child(svg("mods/changes-plus/file.svg").size(13).flex_none().text_color(t.dim))
-      .child(div().flex_1().min_w(0).truncate().child(name))
-      .when(flat && parts.length > 0, (el) =>
-        el.child(
-          div().max_w(110).truncate().text_size(em(0.8)).text_color(t.dim).child(parts.join("/")),
-        ),
-      )
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().child(name))
+        .when(flat && parts.length > 0, el => el.child(
+          div().truncate().text_size(em(0.8)).text_color(t.dim).child(parts.join("/")))))
+      .when(scope === "pr" && file.comments > 0, el => el.child(
+        h_flex().gap(3).items_center().text_color(t.accent)
+          .tooltip(`${file.comments} comentarios de revisión vigentes (incluye resueltos)`)
+          .child(svg("mods/changes-plus/review-comments.svg").size(13))
+          .child(div().text_size(em(0.8)).child(String(file.comments)))))
       .when(file.add > 0, (el) =>
         el.child(div().text_size(em(0.8)).text_color(t.ansi2).child(`+${file.add}`)),
       )
@@ -1238,6 +1488,8 @@ export default class Changes extends View {
           )
           .child(file.status),
       )
+      .when(scope === "pr" && Boolean(file.reviewKey), el =>
+        el.child(this.reviewButton(file.reviewKey, file, `review-file-${file.path}`, t, this.reviewLoading)))
       .when(scope === "staged" || scope === "unstaged", (el) =>
         el.child(
           this.icon(
@@ -1328,17 +1580,20 @@ export default class Changes extends View {
         .rounded(6).border_1().border_color(t.border).bg(t.surface).text_color(t.foreground)
         .text_size(em(0.9)).accessibility_label("Filter files"),
     ));
+    if (this.tab === "review") return root.child(this.renderReview(t));
     root.child(this.renderFileList(t));
     if (this.error && this.files.length)
       root.child(div().px(12).py(6).text_color(t.ansi1).child(this.error));
     if (this.note) root.child(div().px(12).py(6).text_color(t.ansi1).child(this.note));
-    root.child(this.renderCommitFooter(t));
+    if (this.total > (this.settings.limits.files || MAX_FILES))
+      root.child(div().px(12).py(6).text_size(em(0.8)).text_color(t.dim)
+        .child(`First ${(this.settings.limits.files || MAX_FILES).toLocaleString()} files shown`));
     return root;
   }
 
   renderSidebarHeader(t) {
     const head = h_flex()
-      .h(44)
+      .h(32)
       .px(12)
       .gap(6)
       .flex_none()
@@ -1356,6 +1611,7 @@ export default class Changes extends View {
       .border_color(t.selected);
     for (const [tab, label] of [
       ["changes", "Changes"],
+      ["review", "PR Changes"],
       ["commits", "Commits"],
       ["comments", "PR Comments"],
     ]) {
@@ -1381,7 +1637,6 @@ export default class Changes extends View {
           ),
       );
     }
-    head.child(tabs);
     head.child(div().flex_1());
     head.child(this.diffLayoutToggle(t));
     const fileViews = h_flex()
@@ -1420,10 +1675,13 @@ export default class Changes extends View {
     }
     head.child(fileViews);
     head.child(
-      this.icon("changes-refresh", "refresh", this.tab === "comments" ? "Refresh pull request comments" : "Refresh changes", (cx) => this.tab === "comments" ? this.loadPullRequest(cx) : this.refresh(cx), t),
+      this.icon("changes-refresh", "refresh", this.tab === "comments" ? "Refresh pull request comments" : this.tab === "review" ? "Refresh pull request changes" : "Refresh changes", (cx) => this.tab === "comments" ? this.loadPullRequest(cx) : this.tab === "review" ? this.loadReview(cx) : this.refresh(cx), t),
     );
     head.child(this.icon("changes-settings", "settings", "Ajustes de Changes Plus", cx => this.openEditorSettings(cx), t, this.settingsOpen));
-    return head;
+    // Tabs get their own row so PR Changes remains usable in a narrow sidebar.
+    return v_flex().flex_none()
+      .child(h_flex().px(6).py(5).flex_none().child(tabs))
+      .child(head);
   }
 
   openEditorSettings(cx) {
@@ -1441,6 +1699,9 @@ export default class Changes extends View {
         this.settingsSnapshot = raw;
         this.editorTypeDraft = config.settings?.editor?.type === "command" ? "command" : "nvim";
         this.editorCommandInput.set_value(config.settings?.editor?.command ?? DEFAULT_SETTINGS.editor.command);
+        this.testPatternInput.set_value(config.settings?.review?.test_pattern ?? DEFAULT_TEST_PATTERN);
+        this.focusAgentAfterSendDraft = typeof config.settings?.comments?.focus_agent_after_send === "boolean"
+          ? config.settings.comments.focus_agent_after_send : DEFAULT_SETTINGS.comments.focus_agent_after_send;
         this.shortcutLayout = shared("layout");
         const keys = await readTextFile(`${appHome()}/keys.json`);
         if (!this.shortcutLayout || keys === null) throw new Error("No se encuentra el layout activo o keys.json.");
@@ -1457,6 +1718,7 @@ export default class Changes extends View {
     let updatedKeys;
     try {
       if (this.editorTypeDraft === "command") parseEditorCommand(command);
+      testMatcher(this.testPatternInput.value());
       if (shared("layout") !== this.shortcutLayout) throw new Error("El layout ha cambiado. Cierra y vuelve a abrir los ajustes.");
       const keys = JSON.parse(this.shortcutSnapshot);
       const input = this.shortcutInput.value().trim();
@@ -1468,6 +1730,8 @@ export default class Changes extends View {
     const config = JSON.parse(expected);
     config.settings ??= {};
     config.settings.editor = { ...(config.settings.editor ?? {}), type: this.editorTypeDraft, command };
+    config.settings.review = { ...(config.settings.review ?? {}), test_pattern: this.testPatternInput.value() };
+    config.settings.comments = { ...(config.settings.comments ?? {}), focus_agent_after_send: this.focusAgentAfterSendDraft };
     const keysText = JSON.stringify(updatedKeys, null, 2) + "\n";
     const keysChanged = JSON.stringify(updatedKeys) !== JSON.stringify(JSON.parse(this.shortcutSnapshot));
     const configChanged = JSON.stringify(config) !== JSON.stringify(JSON.parse(expected));
@@ -1497,8 +1761,8 @@ export default class Changes extends View {
       .bg(active ? t.selected : t.raised).cursor_pointer().hover(s => s.bg(t.hover))
       .on_click((_e, cx) => action(cx)).child(label);
     const panel = v_flex().flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10)
-      .child(div().font_semibold().child("Ajustes de Changes Plus"))
-      .child(div().child("Editor para abrir archivos"))
+      .child(div().font_semibold().text_size(em(1.2)).child("Ajustes de Changes Plus"))
+      .child(div().font_semibold().child("Editor para abrir archivos"))
       .child(h_flex().gap(6)
         .child(button("editor-setting-nvim", "Neovim", cx => { this.editorTypeDraft = "nvim"; cx.notify(); }, this.editorTypeDraft === "nvim"))
         .child(button("editor-setting-command", "Comando personalizado", cx => { this.editorTypeDraft = "command"; cx.notify(); }, this.editorTypeDraft === "command")));
@@ -1507,7 +1771,22 @@ export default class Changes extends View {
       panel.child(Textarea.new(this.editorCommandInput).w_full().px(8).py(5).rounded(6).border_1().border_color(t.border).bg(t.surface).text_color(t.foreground));
       panel.child(div().text_color(t.dim).whitespace_normal().child("Se ejecuta sin shell en este equipo; no admite archivos de máquinas remotas."));
     }
-    panel.child(div().font_semibold().child("Atajo para mostrar u ocultar Changes"));
+    panel.child(div().border_t(1).border_color(t.border).pt(10).font_semibold().child("Archivos de tests · PR Changes"));
+    panel.child(div().text_color(t.muted).whitespace_normal().child("Expresión regular sobre la ruta completa, sin / delimitadores e ignorando mayúsculas. La probeta oculta o muestra los tests en combinación con el filtro."));
+    panel.child(Textarea.new(this.testPatternInput).id("review-test-pattern").w_full().px(8).py(5).rounded(6).border_1().border_color(t.border).bg(t.surface).text_color(t.foreground));
+    panel.child(button("review-test-pattern-default", "Restablecer patrón por defecto", cx => { this.testPatternInput.set_value(DEFAULT_TEST_PATTERN); cx.notify(); }));
+    panel.child(div().border_t(1).border_color(t.border).pt(10).font_semibold().child("Después de enviar un comentario al agente"));
+    const commentOption = (id, label, value) => {
+      const selected = this.focusAgentAfterSendDraft === value;
+      return Radio.new().id(id).checked(selected).accessibility_label(label).flex().items_center().gap(6).px(8).py(6)
+        .cursor_pointer().on_change((_checked, cx) => { this.focusAgentAfterSendDraft = value; cx.notify(); })
+        .child(div().text_color(selected ? t.accent : t.muted).child(selected ? "◉" : "○"))
+        .child(div().text_color(selected ? t.foreground : t.muted).child(label));
+    };
+    panel.child(RadioGroup.new().flex().gap(6).accessibility_label("Después de enviar un comentario al agente")
+      .child(commentOption("comment-focus-agent", "Ir al agente", true))
+      .child(commentOption("comment-stay-diff", "Mantener el diff", false)));
+    panel.child(div().border_t(1).border_color(t.border).pt(10).font_semibold().child("Atajo para mostrar u ocultar Changes"));
     panel.child(div().text_color(t.muted).whitespace_normal().child(
       `Solo para el layout ${this.shortcutLayout ?? "actual"}. Usa, por ejemplo, alt-g o ctrl-shift-f8. No se sustituyen otros atajos.`
     ));
@@ -1519,6 +1798,29 @@ export default class Changes extends View {
     return panel;
   }
 
+  renderPrThreadExcerpt(thread, excerpt, t) {
+    const tokens = highlightDiff(excerpt.rows.map(row => ({ ...row, new: row.next })), thread.path);
+    const numberWidth = Math.max(3, ...excerpt.rows.map(row => String(row.line).length)) * em(0.65) + 10;
+    const rowHeight = Math.ceil(em(1.7));
+    const font = codeFont();
+    const code = v_flex().w_full().text_size(em(0.9)).when(Boolean(font), el => el.font_family(font));
+    let columns = 0;
+    for (const row of excerpt.rows) {
+      columns = Math.max(columns, Array.from(row.text).reduce((width, char) => width + cellWidth(char, width), 0));
+      const side = row.next === undefined ? "old" : "new";
+      const color = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : null;
+      const rowTokens = tokens.get(`${side}:${row.next ?? row.old}`) ?? [{ text: row.text, kind: "plain" }];
+      code.child(h_flex().h(rowHeight).flex_none().items_center()
+        .when(Boolean(color), el => el.bg(color + "18"))
+        .child(div().w(numberWidth).flex_none().pr(8).text_right().text_color(t.muted)
+          .when(Boolean(color), el => el.bg(color + "25")).child(String(row.line)))
+        .child(div().w(20).flex_none().text_center().text_color(color ?? t.muted).child(row.kind))
+        .child(this.syntaxLine(row, side, t, t.foreground, null, rowTokens).flex_none().pr(8)));
+    }
+    return div().id(`pr-excerpt-${thread.id}`).w_full().min_w(0).h(rowHeight * excerpt.rows.length + 1).flex_none().overflow_x_scrollbar()
+      .border_b(1).border_color(t.border).bg(t.surface).child(code.min_w(numberWidth + 28 + columns * em(0.55)));
+  }
+
   renderPullRequestComments(t) {
     const list = v_flex().id("pr-comments-list").flex_1().min_h(0).overflow_y_scrollbar().p(8).gap(8);
     if (this.prLoading) return list.child(div().text_color(t.dim).child("Cargando pull request y comentarios…"));
@@ -1526,42 +1828,119 @@ export default class Changes extends View {
     if (!this.pr) return list.child(div().text_color(t.dim).child(this.root ? "Selecciona Comments para consultar GitHub." : "No hay repositorio seleccionado."));
     list.child(div().font_semibold().whitespace_normal().child(`PR #${this.pr.number} · ${this.pr.title}`));
     if (this.prActionError) list.child(div().text_color(t.ansi1).whitespace_normal().child(this.prActionError));
-    const unresolved = this.prThreads.filter(thread => !thread.isResolved);
+    const unresolved = applyResolvedThreads(this.prThreads, shared("changes-plus.resolved-threads")).filter(thread => !thread.isResolved);
     list.child(div().text_size(em(0.8)).text_color(t.dim).child(`${unresolved.length} hilos sin resolver`));
     if (!unresolved.length) list.child(div().text_color(t.dim).child("No hay comentarios de revisión sin resolver."));
     for (const thread of unresolved) {
       const comments = thread.comments?.nodes ?? [];
-      const location = thread.line ?? thread.originalLine;
+      const excerpt = prThreadExcerpt(thread);
+      const location = excerpt?.end ?? thread.line ?? thread.originalLine;
+      const lines = excerpt && excerpt.start !== excerpt.end
+        ? `${excerpt.start}–${excerpt.end}`
+        : location ? String(location) : "";
+      const original = excerpt && thread.line != null && thread.line !== excerpt.end;
       const first = comments[0];
       const created = first?.createdAt ? new Date(first.createdAt) : null;
       const date = created && !Number.isNaN(created.getTime()) ? created.toLocaleDateString("es-ES") : "";
-      const card = v_flex().gap(5).p(8).rounded(6).bg(t.raised)
-        .child(h_flex().gap(6).items_center()
-          .child(div().flex_1().min_w(0).truncate().font_semibold().tooltip(thread.path).child(`${thread.path}${location ? `:${location}` : ""}`))
-          .child(this.icon(`pr-open-${thread.id}`, "file", "Abrir diff del archivo", cx => this.pick({ path: thread.path, add: 0, del: 0 }, cx, "pr"), t)))
-        .child(div().text_size(em(0.8)).text_color(t.dim).child([thread.isResolved ? "Resuelto" : "Abierto", first?.author?.login ?? "usuario eliminado", date, thread.isOutdated ? "Desactualizado" : ""].filter(Boolean).join(" / ")));
+      const card = v_flex().min_w(0).flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden()
+        .bg(t.background).text_color(t.foreground)
+        .child(h_flex().gap(6).items_center().px(8).py(4).bg(t.surface).border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).truncate().font_semibold().tooltip(thread.path).child(thread.path))
+          .when(Boolean(lines), el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted)
+            .when(Boolean(original), label => label.tooltip("Numeración original del comentario"))
+            .child(lines)))
+          .child(this.icon(`pr-open-${thread.id}`, "file", "Abrir diff del archivo", cx => this.pick({ path: thread.path, add: 0, del: 0 }, cx, "pr", thread.id), t)));
+      if (excerpt) card.child(this.renderPrThreadExcerpt(thread, excerpt, t));
+      const body = v_flex().min_w(0).gap(6).p(8);
       const resolveButton = () => div().id(`pr-resolve-${thread.id}`).px(9).py(4).rounded(5).border(1).border_color(t.border).bg(t.surface)
         .text_color(thread.viewerCanResolve && !this.prActionBusy ? t.foreground : t.dim)
         .when(thread.viewerCanResolve && !this.prActionBusy, el => el.cursor_pointer().hover(s => s.bg(t.hover)))
         .tooltip(thread.viewerCanResolve ? "Resolver hilo en GitHub" : "No tienes permiso para resolver este hilo")
         .on_click((_e, cx) => { if (thread.viewerCanResolve) this.prAction(cx, "resolve", thread); })
         .child("Resolver hilo");
+      const replying = this.prReplyThread === thread.id;
+      const canReply = Number.isSafeInteger(first?.databaseId) && !this.prActionBusy;
+      const replyButton = (id, label, action, enabled = true) => div().id(id).px(9).py(4).rounded(5).border(1).border_color(t.border).bg(t.surface)
+        .text_color(enabled ? t.foreground : t.dim)
+        .when(enabled, el => el.cursor_pointer().hover(s => s.bg(t.hover)))
+        .on_click((_e, cx) => { if (enabled) action(cx); }).child(label);
+      const openReply = () => replyButton(`pr-reply-${thread.id}`, "Responder", cx => {
+        this.prReplyThread = thread.id; this.prReplyInput.set_value(""); this.prReplyInput.focus(); cx.notify();
+      }, canReply && !this.prReplyThread);
       comments.forEach((comment, index) => {
         const reaction = comment.reactionGroups?.find(group => group.content === "THUMBS_UP");
-        card.child(v_flex().gap(4).py(5)
-        .when(index > 0, el => el.child(div().font_semibold().text_size(em(0.85)).child(comment.author?.login ?? "usuario eliminado")))
-        .child(TextView.markdown(`pr-comment-${thread.id}-${index}`, comment.body || "").selectable().w_full().text_size(em(1.05)))
+        const markdown = comment.body || "";
+        const text = TextView.markdown(`pr-comment-${thread.id}-${index}`, markdown).selectable().scrollable(false)
+          .w_full().min_w(0).whitespace_normal().text_size(em(1.05)).text_color(t.foreground);
+        // Fill the line box behind inline code; the native background alone sits at the baseline.
+        for (const [start, end] of inlineCodeRanges(markdown)) text.highlight_range(start, end, t.raised);
+        body.child(v_flex().min_w(0).gap(6).py(3)
+        .when(index > 0, el => el.pt(8).border_t(1).border_color(t.border))
+        .child(h_flex().gap(6).items_center()
+          .child(div().min_w(0).truncate().font_semibold().child(comment.author?.login ?? "usuario eliminado"))
+          .when(index === 0 && Boolean(date), el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted).child(date)))
+          .when(index === 0 && thread.isOutdated, el => el.child(div().flex_none().text_size(em(0.85)).text_color(t.muted).child("Desactualizado"))))
+        .child(text)
         .child(h_flex().w_full().justify_end().items_center().gap(6)
         .child(div().id(`pr-like-${comment.id}`).px(9).py(4).rounded(5).border(1).border_color(t.border).bg(reaction?.viewerHasReacted ? t.selected : t.surface).text_color(reaction?.viewerHasReacted ? t.accent : t.foreground)
           .when(!this.prActionBusy, el => el.cursor_pointer().hover(s => s.bg(t.hover)))
           .tooltip(reaction?.viewerHasReacted ? "Quitar 👍" : "Reaccionar con 👍")
           .on_click((_e, cx) => this.prAction(cx, "reaction", thread, comment))
           .child(`👍 ${reaction?.users?.totalCount ?? 0}`))
-        .when(index === comments.length - 1, el => el.child(resolveButton()))));
+        .when(index === comments.length - 1, el => el.child(resolveButton()).when(!replying, el => el.child(openReply())))));
       });
-      if (!comments.length) card.child(h_flex().w_full().justify_end().child(resolveButton()));
-      if (thread.comments?.totalCount > comments.length) card.child(div().text_color(t.dim).child(`Se muestran ${comments.length} de ${thread.comments.totalCount} respuestas.`));
-      list.child(card);
+      if (!comments.length) body.child(h_flex().w_full().justify_end().gap(6).child(resolveButton()).when(!replying, el => el.child(openReply())));
+      if (thread.comments?.totalCount > comments.length) body.child(div().text_color(t.muted).child(`Se muestran ${comments.length} de ${thread.comments.totalCount} respuestas.`));
+      if (replying) {
+        body.child(Textarea.new(this.prReplyInput).id(`pr-reply-input-${thread.id}`).w_full().min_h(76).px(8).py(5).rounded(5).border_1().border_color(t.border).bg(t.surface).text_color(t.foreground));
+        body.child(h_flex().gap(6).justify_end()
+          .child(replyButton(`pr-reply-cancel-${thread.id}`, "Cancelar", cx => { this.prReplyThread = null; this.prReplyInput.set_value(""); cx.notify(); }, !this.prActionBusy))
+          .child(replyButton(`pr-reply-send-${thread.id}`, this.prActionBusy ? "Enviando…" : "Responder en GitHub", cx => this.replyToPrThread(cx, thread), canReply && Boolean(this.prReplyInput.value().trim()))));
+      }
+      list.child(card.child(body));
+    }
+    return list;
+  }
+
+  renderReview(t) {
+    const list = v_flex().id("pr-review-list").flex_1().min_h(0).overflow_y_scrollbar().p(6);
+    if (this.reviewLoading) return list.child(div().p(8).text_color(t.dim).child("Cargando cambios del PR…"));
+    if (this.reviewError) return list.child(div().p(8).text_color(t.ansi1).whitespace_normal().child(this.reviewError));
+    const review = this.review;
+    if (!review) return list.child(div().p(8).text_color(t.dim).child("Selecciona una rama con un PR abierto."));
+    const reviewed = review.files.filter(file => this.fileReviewed(review.key, file));
+    let matcher = null, patternError = null;
+    try {
+      matcher = testMatcher(this.settings.review.test_pattern);
+    } catch (error) { patternError = String(error?.message ?? error); }
+    list.child(div().px(8).py(4).font_semibold().whitespace_normal().child(`PR #${review.pr.number} · ${review.pr.title}`));
+    list.child(div().px(8).pb(6).text_size(em(0.8)).text_color(t.dim).whitespace_normal()
+      .child(`${review.pr.baseRefName} → ${review.pr.headRefName} · ${review.pr.headRefOid.slice(0, 7)}\n${reviewed.length}/${review.total} revisados · Local, no se envía a GitHub. Refresca para consultar nuevos commits.`));
+    if (review.files.length < review.total) list.child(div().px(8).text_color(t.blocked).child(`Solo se muestran ${review.files.length} de ${review.total} archivos.`));
+    if (review.commentsError) list.child(div().px(8).text_color(t.blocked).whitespace_normal().child(`No se pudieron cargar los comentarios: ${review.commentsError}`));
+    if (patternError || this.reviewNotice) list.child(div().px(8).text_color(t.ansi1).whitespace_normal().child(patternError || this.reviewNotice));
+    const query = this.fileFilter.value();
+    let remainingRows = MAX_REVIEW_ROWS;
+    for (const [done, label] of [[false, "Pending"], [true, "Reviewed"]]) {
+      const all = review.files.filter(file => this.fileReviewed(review.key, file) === done);
+      const files = visibleReviewFiles(all, query, this.hideReviewTests, matcher);
+      const groupId = done ? "pr-reviewed" : "pr-pending";
+      const { shown, omitted, omittedFiles } = limitedReviewRows(files, this.view, this.closed, groupId, remainingRows);
+      remainingRows -= shown.length;
+      list.child(h_flex().h(34).px(8).gap(6).items_center().flex_none()
+        .child(div().font_semibold().child(label))
+        .child(div().text_color(t.dim).child(query || this.hideReviewTests ? `${files.length}/${all.length}` : String(all.length)))
+        .child(div().flex_1())
+        .when(!done, el => el.child(this.icon("review-all-tests", "test-tube",
+          this.hideReviewTests ? "Mostrar archivos de tests" : "Ocultar archivos de tests",
+          cx => { this.hideReviewTests = !this.hideReviewTests; cx.notify(); }, t, Boolean(this.hideReviewTests), Boolean(patternError) && !this.hideReviewTests, 24))));
+      list.children(shown.map(row => row.kind === "file"
+        ? this.fileRow(row.file, row.depth, t, "pr")
+        : this.folderRow(row, groupId, t)));
+      if (omitted) list.child(div().px(8).py(6).text_color(t.blocked).whitespace_normal()
+        .child(`Límite de ${MAX_REVIEW_ROWS} filas: ${omittedFiles} archivos y ${omitted - omittedFiles} carpetas sin mostrar. Usa el filtro para reducir la lista.`));
+      if (!files.length) list.child(div().px(8).pb(6).text_color(t.dim)
+        .child((query || this.hideReviewTests) && all.length ? "No matching files" : done ? "Aún no hay archivos revisados" : "No quedan archivos pendientes"));
     }
     return list;
   }
@@ -1593,6 +1972,9 @@ export default class Changes extends View {
           .gap(6)
           .items_center()
           .flex_none()
+          .when(isStaged, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => { this.stagedCollapsed = !this.stagedCollapsed; cx.notify(); })
+            .child(div().text_color(t.dim).child(this.stagedCollapsed ? "▸" : "▾")))
           .child(div().font_semibold().text_size(em(0.9)).child(label))
           .child(div().text_size(em(0.8)).text_color(t.dim).child(query ? `${group.length}/${count}` : String(count)))
           .child(div().flex_1())
@@ -1609,6 +1991,7 @@ export default class Changes extends View {
             ),
           ),
       );
+      if (isStaged && this.stagedCollapsed) continue;
       if (!group.length) {
         list.child(
           div()
@@ -1642,9 +2025,9 @@ export default class Changes extends View {
 
   renderCommitted(list, t) {
     const committed = this.committed;
-    if (!committed) return;
+    if (!this.root) return;
     const query = this.fileFilter.value();
-    const files = filterFiles(committed.files, query);
+    const files = filterFiles(committed?.files ?? [], query);
     list.child(div().h(1).w_full().flex_none().my(4).bg(t.border));
     list.child(
       h_flex()
@@ -1654,13 +2037,62 @@ export default class Changes extends View {
         .gap(6)
         .items_center()
         .flex_none()
+        .cursor_pointer()
+        .hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.committedOpen = !this.committedOpen;
+          if (this.committedOpen) this.loadCommitted(cx);
+          else this.comparisonBranchOpen = false;
+          cx.notify();
+        })
+        .child(div().text_color(t.dim).child(this.committedOpen ? "▾" : "▸"))
         .child(div().font_semibold().text_size(em(0.9)).child("Committed"))
-        .child(div().text_size(em(0.8)).text_color(t.dim).child(query ? `${files.length}/${committed.total}` : String(committed.total)))
+        .when(Boolean(this.committedOpen && committed && !committed.error), el => el.child(div().text_size(em(0.8)).text_color(t.dim).child(query ? `${files.length}/${committed.total}` : String(committed.total))))
         .child(div().flex_1())
-        .child(
-          div().min_w(0).truncate().text_size(em(0.8)).text_color(t.dim).child(`since ${committed.name}`),
-        ),
+        .when(this.committedOpen, el => el.child(
+          div().min_w(0).truncate().text_size(em(0.8)).text_color(t.dim).child(committed?.name ? `since ${committed.name}` : "Base automática"),
+        ))
+        .when(this.committedOpen, el => el.child(this.icon("comparison-branch-edit", "pencil", "Cambiar rama de comparación de este espacio", cx => {
+          const space = spaces().find(s => s.active)?.id;
+          this.comparisonBranchSpace = space;
+          this.comparisonBranchInput.set_value(space ? (shared("changes-plus.comparison-branches") ?? {})[space] ?? "" : "");
+          this.comparisonBranchOpen = true;
+          cx.notify();
+          this.comparisonBranchInput.focus();
+        }, t, this.comparisonBranchOpen))),
     );
+    if (!this.committedOpen) return;
+    if (this.committedLoading && !committed) list.child(div().px(8).py(6).text_color(t.dim).child("Cargando cambios confirmados…"));
+    if (this.comparisonBranchOpen) {
+      const button = (id, label, action) => div().id(id).px(8).py(4).rounded(4).bg(t.raised)
+        .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => action(cx)).child(label);
+      list.child(v_flex().px(8).pb(6).gap(5)
+        .child(div().text_size(em(0.8)).text_color(t.muted).whitespace_normal().child("Solo este espacio. Ejemplo: origin/develop. Vacío: automática. Usa el último fetch."))
+        .child(Textarea.new(this.comparisonBranchInput).id("comparison-branch-input").w_full().px(8).py(5).rounded(6).border_1().border_color(t.border).bg(t.surface).text_color(t.foreground))
+        .child(h_flex().gap(6)
+          .child(button("comparison-branch-save", "Guardar", cx => {
+            const space = spaces().find(s => s.active)?.id;
+            if (!space || space !== this.comparisonBranchSpace) {
+              this.comparisonBranchOpen = false;
+              cx.notify();
+              return;
+            }
+            const branches = { ...(shared("changes-plus.comparison-branches") ?? {}) };
+            const branch = this.comparisonBranchInput.value().trim();
+            if (branch) branches[space] = branch;
+            else delete branches[space];
+            setShared("changes-plus.comparison-branches", branches);
+            this.comparisonBranchOpen = false;
+            this.refresh(cx);
+            cx.notify();
+          }))
+          .child(button("comparison-branch-cancel", "Cancelar", cx => { this.comparisonBranchOpen = false; cx.notify(); }))));
+    }
+    if (committed?.error) {
+      list.child(div().px(8).py(6).text_color(t.ansi1).whitespace_normal().child(committed.error));
+      return;
+    }
+    if (!committed) return;
     if (files.length) list.children(this.fileRows(files, "committed", t));
     else
       list.child(
@@ -1669,15 +2101,15 @@ export default class Changes extends View {
   }
 
   // Tree or flat rows for one group, honouring the sidebar's view toggle.
-  fileRows(group, scope, t) {
+  fileRows(group, scope, t, groupId = scope) {
     if (this.view === "flat") return group.map((file) => this.fileRow(file, 0, t, scope));
     const closed = new Set(
-      [...this.closed].filter((k) => k.startsWith(scope + ":")).map((k) => k.slice(scope.length + 1)),
+      [...this.closed].filter((k) => k.startsWith(groupId + ":")).map((k) => k.slice(groupId.length + 1)),
     );
     return fileTree(group, closed).map((row) =>
       row.kind === "file"
         ? this.fileRow(row.file, row.depth, t, scope)
-        : this.folderRow(row, scope, t),
+        : this.folderRow(row, groupId, t),
     );
   }
 
@@ -1866,7 +2298,7 @@ export default class Changes extends View {
         else this.closed.add(closedKey);
         cx.notify();
       })
-      .children(this.guides(row.depth, 28, t))
+      .when(row.depth > 0, el => el.child(this.guides(row.depth, 28, t)))
       .child(svg(`mods/changes-plus/${chevron}.svg`).size(11).text_color(t.muted))
       .child(div().min_w(0).truncate().child(row.name));
   }
@@ -2181,6 +2613,18 @@ export default class Changes extends View {
         ),
       );
     root.child(head);
+    if (this.diffSearchOpen) root.child(h_flex().px(12).py(6).gap(8).items_center().flex_none().bg(t.surface)
+      .child(Input.new(this.diffSearch).id("diff-search").w(240).h(30).px(8).py(5)
+        .rounded(5).border_1().border_color(t.border).text_color(t.foreground)
+        .accessibility_label("Buscar en el diff"))
+      .child(div().text_size(em(0.8)).text_color(t.muted)
+        .child(this.diffSearchCount ? `${this.diffSearchIndex + 1} / ${this.diffSearchCount}` : "Sin resultados"))
+      .child(div().id("diff-search-prev").px(6).cursor_pointer().tooltip("Anterior (Mayús+Enter)")
+        .on_click((_e, cx) => this.moveDiffSearch(-1, cx)).child("↑"))
+      .child(div().id("diff-search-next").px(6).cursor_pointer().tooltip("Siguiente (Enter)")
+        .on_click((_e, cx) => this.moveDiffSearch(1, cx)).child("↓"))
+      .child(div().id("diff-search-close").px(6).cursor_pointer().tooltip("Cerrar búsqueda (Esc)")
+        .on_click((_e, cx) => { this.diffSearchOpen = false; this.diffFocus.focus(); cx.notify(); }).child("×")));
     if (this.discardTarget) {
       const target = this.discardTarget;
       root.child(h_flex().px(14).py(8).gap(10).items_center().bg(t.surface)
@@ -2237,6 +2681,8 @@ export default class Changes extends View {
               `${this.scope === "pr" ? `${this.commitRef?.name} · base → head` : this.scope === "commit" ? `Commit ${this.commitRef?.short} · ${this.commitRef?.subject}` : this.scope === "committed" ? `Committed · ${this.commitRef?.name} → HEAD` : this.scope === "staged" ? "Staged · HEAD → Index" : this.scope === "unstaged" ? "Unstaged · Index → Working tree" : "All changes"} · ${this.root || ""}`,
             ),
         )
+        .when(Boolean(this.reviewSelection && this.path), el => el.child(
+          this.reviewButton(this.reviewSelection.key, this.reviewSelection.file, "diff-review-file", t, this.diffLoading || Boolean(this.note || this.error))))
         .child(div().text_color(t.ansi2).child("+ Added"))
         .child(div().text_color(t.ansi1).child("− Removed")),
     );
@@ -2275,31 +2721,7 @@ export default class Changes extends View {
               .items_center()
               .border_l(1)
               .border_color(t.border)
-              .child(div().flex_1().child("After"))
-              .child(
-                this.icon(
-                  "diff-scroll-left",
-                  "chevron-left",
-                  "Scroll both sides left",
-                  (cx) => this.scrollSplit(-em(16), cx),
-                  t,
-                  false,
-                  !this.splitOffset,
-                  20,
-                ),
-              )
-              .child(
-                this.icon(
-                  "diff-scroll-right",
-                  "chevron-right",
-                  "Scroll both sides right",
-                  (cx) => this.scrollSplit(em(16), cx),
-                  t,
-                  false,
-                  this.splitOffset >= Math.max(0, (this.width || 300) - 160),
-                  20,
-                ),
-              ),
+              .child(div().flex_1().child("After")),
           ),
       );
     // Cache paired rows by array identity. Both sides share one virtual list,
@@ -2309,7 +2731,18 @@ export default class Changes extends View {
       this.pairedRows = splitDiffRows(this.rows);
     }
     const rows = split ? this.pairedRows : this.rows;
-    const displayRows = this.diffDisplayRows(rows, split);
+    const charWidth = this.diffCharWidth || em(0.6);
+    const numberWidth = Math.ceil((this.diffNumberDigits || 3) * charWidth);
+    const gutter = split ? 20 + numberWidth + 10 + 6 + 1 : 20 + 2 * numberWidth + 10 + 6;
+    const columns = Math.max(4, Math.floor(((this.diffScroll.width || 600) / (split ? 2 : 1) - gutter - 10) / charWidth));
+    // Both height measurement and visible rows reuse wrapping until the column count changes.
+    if (this.diffWrapColumns !== columns) {
+      this.diffWrapColumns = columns;
+      this.diffWrappedRows = new WeakMap();
+      this.diffMeasuredRows = null;
+    }
+    this.diffLineHeight = height;
+    let displayRows = this.diffDisplayRows(rows, split, height);
     if (this.commentOpen && this.commentSelection) {
       const s = this.commentSelection;
       const end = Math.max(s.start, s.end ?? s.start);
@@ -2317,24 +2750,43 @@ export default class Changes extends View {
         ? item.index === end
         : item.row[s.side] === end));
       if (after >= 0) {
-        const agentCount = this.commentAgents().length;
-        const composerHeight = this.commentInputHeight + 56 + (agentCount === 0 ? 24 : agentCount > 1 ? 24 + agentCount * 30 : 0) + (this.commentNotice ? 24 : 0);
+        const composerHeight = this.composerHeight || 220;
+        displayRows = displayRows.slice();
         displayRows.splice(after + 1, 0, { composer: true, height: composerHeight });
         if (this.revealComposer && this.diffScroll.height) {
-          this.diffScroll.top = Math.max(this.diffScroll.top, (after + 1) * height + composerHeight - this.diffScroll.height);
+          const bottom = displayRows.slice(0, after + 2).reduce((sum, item) => sum + (item.height || height), 0);
+          this.diffScroll.top = Math.max(this.diffScroll.top, bottom - this.diffScroll.height);
           this.revealComposer = false;
         }
       }
     }
-    const openThread = (this.diffPrThreads ?? []).find(thread => thread.id === this.openPrThread);
-    if (openThread) {
-      const details = v_flex().px(14).py(6).gap(5).max_h(220).overflow_y_scrollbar().bg(t.raised)
-        .child(h_flex().items_center().child(div().flex_1().font_semibold().child("Comentario del PR"))
-          .child(this.icon("pr-thread-close", "close", "Cerrar comentario", cx => { this.openPrThread = null; cx.notify(); }, t)));
-      openThread.comments.forEach((comment, index) => details.child(v_flex().gap(4)
-        .child(div().font_semibold().child(comment.author))
-        .child(TextView.markdown(`diff-pr-thread-${openThread.id}-${index}`, comment.body).selectable().w_full())));
-      root.child(details);
+    const query = this.diffSearchOpen ? this.diffSearch.value().toLowerCase() : "";
+    const matches = [];
+    for (let itemIndex = 0; query && itemIndex < displayRows.length; itemIndex++) {
+      const item = displayRows[itemIndex];
+      if (!item.row || item.row.kind === "@") continue;
+      const entries = split && item.row.kind === "pair"
+        ? [["left", item.row.left], ["right", item.row.right]]
+        : [["inline", item.row]];
+      for (const [side, entry] of entries) {
+        const text = entry?.text?.toLowerCase() ?? "";
+        for (let at = text.indexOf(query); at !== -1; at = text.indexOf(query, at + query.length))
+          matches.push({ itemIndex, index: item.index, side, start: at, end: at + query.length });
+      }
+    }
+    this.diffSearchCount = matches.length;
+    this.diffSearchIndex = matches.length ? Math.min(this.diffSearchIndex, matches.length - 1) : 0;
+    this.diffSearchMatches = matches;
+    if (this.diffSearchReveal && matches.length) {
+      const target = matches[this.diffSearchIndex];
+      const top = displayRows.slice(0, target.itemIndex).reduce((sum, item) => sum + (item.height || height), 0);
+      this.diffScroll.top = Math.max(0, top - this.diffScroll.height / 3);
+      this.diffSearchReveal = false;
+    }
+    if (this.revealPrThread && !this.diffLoading && this.diffScroll.height) {
+      const top = threadScrollOffset(displayRows, this.revealPrThread, height);
+      if (top !== null) this.diffScroll.top = Math.max(0, top - this.diffScroll.height / 3);
+      this.revealPrThread = null;
     }
     const viewport = div()
       .flex_1()
@@ -2345,19 +2797,23 @@ export default class Changes extends View {
       .when(Boolean(codeFont()), (el) => el.font_family(codeFont()))
       .text_size(em(1));
     const body = this.diffScroll.view(displayRows, height, item => {
-      if (item.composer) return this.commentPanel(t).h(item.height);
-      if (item.thread) return this.prThreadRow(item.thread, t, height, split)
-        .on_click((_e, cx) => this.diffItemClick(item.key, split, cx));
-      return split ? this.splitRow(item.row, t, height, item.index) : this.diffRow(item.row, t, height, item.index);
-    }, t, cx => this.endTextSelection(cx), split ? (delta, cx) => this.scrollSplit(delta, cx) : null);
-    if (split) viewport.child(body);
-    else viewport.child(div().id("factory-diff-x").size_full().overflow_x_scrollbar()
-      .child(div().w_full().min_w(this.width || 300).h_full().flex().flex_col().child(body)));
+      if (item.composer) {
+        if (!split) return div().w_full().h(item.height).px(32).py(6).child(this.commentPanel(t));
+        const side = this.commentSelection?.side === "left" ? "left" : "right";
+        return h_flex().w_full().h(item.height).items_start()
+          .children(["left", "right"].map(column => div().w(0).flex_1().min_w(0).h_full().px(12).py(6)
+            .when(column === "right", el => el.border_l(1).border_color(t.border))
+            .when(column === side, el => el.child(this.commentPanel(t)))));
+      }
+      if (item.thread) return this.prThreadRow(item.thread, t, height, split);
+      return split ? this.splitRow(item.row, t, item.height, item.index) : this.diffRow(item.row, t, item.height, item.index);
+    }, t, cx => this.endTextSelection(cx));
+    viewport.child(body);
     root.child(viewport);
-    root.child(h_flex().h(27).px(12).gap(12).items_center().flex_none().border_t(1).border_color(t.border)
+    root.child(h_flex().h(22).px(12).gap(12).items_center().flex_none().min_w(0).border_t(1).border_color(t.border)
       .text_size(em(0.8)).text_color(t.muted)
-      .child(this.commentOpen ? "Enter enviar   Shift+Enter nueva línea   Esc cancelar" : "Arrastrar para seleccionar texto · Ctrl+C copiar · + para comentar"));
-    if (this.commentNotice && !this.commentOpen) root.child(div().px(12).text_size(em(0.8)).text_color(t.muted).child(this.commentNotice));
+      .child(div().min_w(0).truncate().child(this.commentOpen ? "Enter enviar   Shift+Enter nueva línea   Esc cancelar" : "Arrastrar para seleccionar texto · Ctrl+C copiar · + para comentar"))
+      .when(Boolean(this.commentNotice && !this.commentOpen), el => el.child(div().min_w(0).truncate().child(this.commentNotice))));
     if (this.truncated)
       root.child(
         div()
@@ -2370,56 +2826,62 @@ export default class Changes extends View {
     return root;
   }
 
-  // One horizontal offset moves both text columns, leaving line gutters fixed.
-  scrollSplit(delta, cx) {
-    this.splitOffset = Math.max(
-      0,
-      Math.min(Math.max(0, (this.width || 300) - 160), this.splitOffset + delta),
-    );
-    cx.notify();
-  }
-
-  diffDisplayRows(rows, split) {
-    const threads = this.scope === "pr" ? (this.diffPrThreads ?? []) : [];
-    const matches = new Map();
-    for (const thread of threads) {
-      const found = [];
-      rows.forEach((row, index) => {
-        const entry = split ? (thread.side === "LEFT" ? row.left : row.right) : row;
-        const number = thread.side === "LEFT" ? entry?.old : entry?.next;
-        if (number === thread.line) found.push(index);
-      });
-      if (found.length === 1) {
-        const index = found[0];
-        if (!matches.has(index)) matches.set(index, []);
-        matches.get(index).push(thread);
-      }
+  diffDisplayRows(rows, split, lineHeight) {
+    if (this.diffMeasuredRows?.source !== rows || this.diffMeasuredRows.lineHeight !== lineHeight) {
+      const count = row => row ? this.diffWrapInfo(row).count : 1;
+      const items = rows.map((row, index) => ({
+        row, index, height: lineHeight * (row.kind === "pair"
+          ? Math.max(count(row.left), count(row.right)) : count(row)),
+      }));
+      this.diffMeasuredRows = { source: rows, lineHeight, items };
     }
-    return rows.flatMap((row, index) => [
-      { key: `line:${index}`, row, index },
-      ...(matches.get(index) ?? []).map(thread => ({ key: `thread:${thread.id}`, thread })),
+    const items = this.diffMeasuredRows.items;
+    const threads = this.scope === "pr" ? (this.diffPrThreads ?? []) : [];
+    if (!threads.length) return items;
+    const matches = threadAnchors(rows, threads, split, this.prFileExists);
+    if (!matches.size) return items;
+    return items.flatMap(item => [
+      item,
+      ...(matches.get(item.index) ?? []).map(thread => ({ thread })),
     ]);
   }
 
   prThreadRow(thread, t, height, split = false) {
     const first = thread.comments?.[0];
     const preview = String(first?.body ?? "").replace(/\s+/g, " ").slice(0, 180);
-    const marker = div().id(`diff-pr-${thread.id}`).h(height).px(12).min_w(0).flex_1().bg(t.selected)
-      .text_color(t.accent).truncate().hover(s => s.bg(t.hover))
-      .child(`💬 ${first?.author ?? "GitHub"}: ${preview} · clic para leer`);
+    const marker = h_flex().id(`diff-pr-${thread.id}`).h(height).items_center().gap(4).min_w(0).flex_1().bg(t.selected)
+      .child(this.icon(`diff-pr-open-${thread.id}`, "review-comments", "Abrir hilo de revisión", cx =>
+        this.openLineComment(thread.anchorIndex, split, thread.side === "LEFT" ? "left" : "right", cx, thread), t, false, this.commentBusy, 20))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.accent)
+        .child(`${thread.isResolved ? "Resuelto · " : ""}${thread.outdated ? "OUTDATED · ubicación aproximada · " : ""}${first?.author ?? "GitHub"}: ${preview}`));
     if (!split) return marker.w_full();
-    const empty = div().flex_1().min_w(0).h(height);
-    return h_flex().id(`diff-pr-row-${thread.id}`).w_full().h(height).children(thread.side === "LEFT" ? [marker, empty] : [empty, marker]);
+    return h_flex().id(`diff-pr-row-${thread.id}`).w_full().h(height)
+      .children(["LEFT", "RIGHT"].map(side => div().w(0).flex_1().min_w(0).h_full().overflow_hidden()
+        .when(side === "RIGHT", el => el.border_l(1).border_color(t.border))
+        .when(side === thread.side, el => el.child(marker.w_full()))));
   }
 
-  diffItemClick(key, split, cx) {
-    if (key.startsWith("thread:")) {
-      this.openPrThread = this.openPrThread === key.slice(7) ? null : key.slice(7);
-      cx.notify();
-    }
+  openLineComment(index, split, side, cx, thread = null) {
+    if (this.commentBusy) return;
+    const row = split ? this.pairedRows[index]?.[side] : this.rows[index];
+    if (!row || (!row.old && !row.next)) return;
+    if (!thread && this.scope === "pr")
+      thread = threadAnchors(split ? this.pairedRows : this.rows, this.diffPrThreads ?? [], split, this.prFileExists).get(index)
+        ?.find(item => !split || item.side === (side === "left" ? "LEFT" : "RIGHT")) ?? null;
+    this.commentSelection = { path: this.path, context: this.context, scope: this.scope,
+      layout: "text", split, side, start: index, end: index, excerpt: row.text ?? "" };
+    this.commentThread = thread;
+    this.prEdit = null;
+    this.prepareCommentCode(thread);
+    this.commentOpen = true;
+    this.commentNotice = null;
+    this.revealComposer = true;
+    this.commentInput.focus();
+    cx.notify();
   }
 
   endTextSelection(cx) {
+    this.codeDragging = false;
     if (!this.textDragging) return;
     this.textDragging = false;
     cx.notify();
@@ -2447,18 +2909,36 @@ export default class Changes extends View {
     const visible = index === last && (!split || (hasText ? selection.side : this.hoverLine?.side) === side);
     return div().w(20).h(height).flex_none().child(visible
       ? this.icon(`comment-line-${index}-${side}`, "comment-add", "Comentar selección o línea", cx => {
-          const source = split ? this.pairedRows : this.rows;
-          const first = hasText ? orderedRange(selection)[0] : { index };
+          if (!hasText) return this.openLineComment(index, split, side, cx);
+          const first = orderedRange(selection)[0];
           this.commentSelection = { path: this.path, context: this.context, scope: this.scope,
             layout: "text", split, side, start: first.index, end: index,
-            excerpt: hasText ? this.selectionText() : (split ? source[index][side]?.text : source[index]?.text) ?? "" };
+            excerpt: this.selectionText() };
+          this.commentThread = null;
+          this.prEdit = null;
+          this.prepareCommentCode(null);
           this.commentOpen = true;
           this.commentNotice = null;
           this.revealComposer = true;
           this.commentInput.focus();
           cx.notify();
-        }, t, false, this.textDragging, 20)
+        }, t, false, this.textDragging || this.commentBusy, 20)
       : div());
+  }
+
+  diffWrapInfo(row) {
+    let info = this.diffWrappedRows.get(row);
+    if (!info) {
+      info = { count: wrappedLineCount(row.text ?? "", this.diffWrapColumns) };
+      this.diffWrappedRows.set(row, info);
+    }
+    return info;
+  }
+
+  wrappedRow(row) {
+    if (!row) return wrapLine("", this.diffWrapColumns);
+    const info = this.diffWrapInfo(row);
+    return info.segments ??= wrapLine(row.text ?? "", this.diffWrapColumns);
   }
 
   selectableCode(row, syntaxSide, t, fallback, index, split, side) {
@@ -2466,16 +2946,20 @@ export default class Changes extends View {
     const selection = this.textSelection;
     const range = selection && selection.split === split && (!split || selection.side === side)
       ? selectedOffsets(selection, index, text.length) : null;
-    const line = this.syntaxLine(row, syntaxSide, t, fallback, range).relative().cursor_text()
+    const searchRanges = (this.diffSearchMatches ?? []).filter(match => match.index === index && match.side === side);
+    const segments = this.wrappedRow(row);
+    const offsetAt = event => wrappedOffset(text, segments, event.local_position?.x ?? 0,
+      event.local_position?.y ?? 0, this.diffCharWidth || em(0.6), this.diffLineHeight);
+    const line = v_flex().gap(0).w_full().children(segments.map(segment =>
+      this.syntaxLine(row, syntaxSide, t, fallback, range, null, segment, searchRanges)
+        .h(this.diffLineHeight).flex_none().whitespace_nowrap())).relative().cursor_text()
       .id(`select-code-${split}-${index}-${side}`)
       .on_mouse_down("left", (event, cx) => {
-        const offset = columnOffset(text, Math.max(0, event.local_position?.x ?? 0) / (this.diffCharWidth || em(0.6)));
+        const offset = offsetAt(event);
         const [start, end] = event.click_count >= 3 ? [0, text.length]
           : event.click_count === 2 ? wordRange(text, offset) : [offset, offset];
         this.textSelection = { split, side, anchor: { index, offset: start }, focus: { index, offset: end } };
         this.textDragging = event.click_count === 1;
-        this.commentOpen = false;
-        this.commentSelection = null;
         this.diffFocus.focus();
         cx.stop_propagation();
         cx.notify();
@@ -2486,7 +2970,7 @@ export default class Changes extends View {
           cx.notify();
         }
         if (!this.textDragging || this.textSelection?.split !== split || (split && this.textSelection.side !== side)) return;
-        const offset = columnOffset(text, Math.max(0, event.local_position.x) / (this.diffCharWidth || em(0.6)));
+        const offset = offsetAt(event);
         if (this.textSelection.focus.index === index && this.textSelection.focus.offset === offset) return;
         this.textSelection = { ...this.textSelection, focus: { index, offset } };
         cx.notify();
@@ -2500,12 +2984,27 @@ export default class Changes extends View {
   }
 
   commentAgents() {
-    return agents().filter(a => a.space === this.diffSpace &&
-      (a.app === "opencode" || a.program?.key === "opencode" || a.program?.name === "OpenCode"));
+    return commentAgentsInSpace(agents(), this.diffSpace);
   }
 
   diffKey(event, cx) {
     const key = String(event.key || "").toLowerCase();
+    if (key === "f" && (event.modifiers?.control || event.modifiers?.platform) && !event.modifiers?.alt) {
+      this.diffSearchOpen = true;
+      this.diffSearchReveal = true;
+      this.diffSearch.focus();
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (key === "escape" && this.diffSearchOpen) {
+      this.diffSearchOpen = false;
+      this.diffFocus.focus();
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (this.diffSearchFocused) return;
     if (key === "c" && (event.modifiers?.control || event.modifiers?.platform) && !event.modifiers?.alt && !this.commentOpen) {
       const text = this.selectionText();
       if (!text) return;
@@ -2525,6 +3024,13 @@ export default class Changes extends View {
       this.requestDiscard(cx);
     } else return;
     cx.stop_propagation();
+    cx.notify();
+  }
+
+  moveDiffSearch(direction, cx) {
+    if (!this.diffSearchCount) return;
+    this.diffSearchIndex = (this.diffSearchIndex + direction + this.diffSearchCount) % this.diffSearchCount;
+    this.diffSearchReveal = true;
     cx.notify();
   }
 
@@ -2619,7 +3125,173 @@ export default class Changes extends View {
     return true;
   }
 
+  releaseCommentCode() {
+    this.commentCode = null;
+    this.codeSelection = null;
+  }
+
+  prepareCommentCode(thread) {
+    this.releaseCommentCode();
+    if (!thread) return;
+    const blocks = thread.comments.map(comment => commentBlocks(comment.body, this.path).map(block => {
+      if (block.kind !== "code") return block;
+      return { ...block, lines: coloredCode(block) };
+    }));
+    this.commentCode = { id: thread.id, blocks };
+  }
+
+  close() {
+    this.releaseCommentCode();
+  }
+
+  renderCommentBody(thread, comment, index, t) {
+    const blocks = this.commentCode?.id === thread.id ? this.commentCode.blocks[index] :
+      commentBlocks(comment.body, this.path).map(block => block.kind === "code" ? { ...block, lines: coloredCode(block) } : block);
+    const body = v_flex().w_full().min_w(0).flex_none().gap(8);
+    blocks.forEach((block, part) => {
+      const id = `inline-pr-${thread.id}-${index}-${part}`;
+      if (block.kind === "markdown") {
+        body.child(TextView.markdown(id, commentMarkdown(block.text)).selectable().scrollable(false).w_full().min_w(0).whitespace_normal());
+        return;
+      }
+      const header = h_flex().px(10).h(28).items_center().gap(8).flex_none().border_b(1).border_color(t.border)
+        .child(div().flex_1().text_size(em(0.75)).text_color(t.muted).child(block.label || "texto"));
+      header.child(div().id(`${id}-copy`).px(7).py(3).rounded(4).cursor_pointer().text_size(em(0.75))
+        .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Copiar bloque completo")
+        .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(block.text); }).child("Copiar"));
+      const box = v_flex().w_full().min_w(0).flex_none().rounded(5).border_1().border_color(t.border).overflow_hidden().bg(t.surface).child(header);
+      const code = v_flex().gap(0).py(8).px(10).flex_none().text_size(em(1))
+        .min_w(Math.max(100, ...block.lines.map(row => row.text.replace(/\t/g, "    ").length * em(0.6) + 24)))
+        .when(Boolean(codeFont()), el => el.font_family(codeFont())).track_focus(this.codeFocus)
+        .on_mouse_up("left", (_e, cx) => { this.codeDragging = false; cx.stop_propagation(); })
+        .on_key_down((event, cx) => {
+          if (String(event.key).toLowerCase() === "c" && (event.modifiers?.control || event.modifiers?.platform) && this.codeSelection?.id === id) {
+            const text = selectedText(this.codeSelection, block.lines);
+            if (text) { cx.write_to_clipboard(text); cx.stop_propagation(); }
+          }
+        });
+      block.lines.forEach((row, line) => {
+        const selection = this.codeSelection?.id === id ? this.codeSelection : null;
+        code.child(this.syntaxLine(row, "new", t, t.foreground, selectedOffsets(selection, line, row.text.length), row.tokens)
+          .h(Math.ceil(em(1.6))).w_full().id(`${id}-line-${line}`).cursor_text()
+          .on_mouse_down("left", (event, cx) => {
+            const offset = columnOffset(row.text, Math.max(0, event.local_position?.x ?? 0) / (this.diffCharWidth || em(0.6)));
+            const [start, end] = event.click_count >= 3 ? [0, row.text.length] :
+              event.click_count === 2 ? wordRange(row.text, offset) : [offset, offset];
+            this.codeSelection = { id, split: false, anchor: { index: line, offset: start }, focus: { index: line, offset: end } };
+            this.codeDragging = event.click_count === 1;
+            this.codeFocus.focus(); cx.stop_propagation(); cx.notify();
+          })
+          .on_mouse_move((event, cx) => {
+            if (!this.codeDragging || this.codeSelection?.id !== id) return;
+            const offset = columnOffset(row.text, Math.max(0, event.local_position?.x ?? 0) / (this.diffCharWidth || em(0.6)));
+            this.codeSelection = { ...this.codeSelection, focus: { index: line, offset } };
+            cx.notify();
+          }));
+      });
+      box.child(div().id(`${id}-scroll`).w_full().min_w(0).overflow_x_scrollbar().child(code));
+      body.child(box);
+    });
+    return body;
+  }
+
+  savePrEdit(cx) {
+    const edit = this.prEdit, thread = this.commentThread;
+    const body = this.prEditInput.value();
+    if (this.commentBusy || !edit || edit.threadId !== thread?.id || !body.trim()) return;
+    const root = this.root, on = this.on;
+    this.commentBusy = true; this.commentNotice = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const query = `query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { comments(last: 1) { nodes { id body viewerDidAuthor viewerCanUpdate } } } } }`;
+        const current = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "-f", `id=${thread.id}`], { cwd: root, on });
+        if (current.code !== 0) throw new Error(current.stderr || "No se pudo verificar el comentario.");
+        const data = JSON.parse(current.stdout);
+        const last = data.data?.node?.comments?.nodes?.[0];
+        if (data.errors || last?.id !== edit.id || !last.viewerDidAuthor || !last.viewerCanUpdate || last.body !== edit.body)
+          throw new Error("El hilo ha cambiado o no puedes editar el último mensaje. Refresca el PR.");
+        const mutation = `mutation($id: ID!, $body: String!) { updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) { pullRequestReviewComment { id body } } }`;
+        const result = await exec("gh", ["api", "graphql", "-f", `query=${mutation}`, "-f", `id=${edit.id}`, "-f", `body=${body}`], { cwd: root, on });
+        if (result.code !== 0) throw new Error(result.stderr || "Actualización no confirmada.");
+        const updated = JSON.parse(result.stdout);
+        const comment = updated.data?.updatePullRequestReviewComment?.pullRequestReviewComment;
+        if (updated.errors || comment?.id !== edit.id) throw new Error("Actualización no confirmada.");
+        thread.comments.find(c => c.id === edit.id).body = comment.body;
+        this.prepareCommentCode(thread);
+        this.prEdit = null;
+        this.commentNotice = "Comentario actualizado en GitHub. Refresca PR Changes para actualizar su lista.";
+      } catch (error) {
+        this.commentNotice = `${String(error.message)} Comprueba GitHub antes de reintentar.`;
+      } finally { this.commentBusy = false; cx.notify(); }
+    });
+  }
+
+  publishPrComment(cx) {
+    const selection = this.commentSelection, text = this.commentInput.value().trim();
+    if (this.commentBusy || this.prEdit || !selection || !text || !this.diffPrInfo) return;
+    const thread = this.commentThread, pr = this.diffPrInfo;
+    const root = this.root, on = this.on, context = this.context, selected = this.selection;
+    const row = selection.split ? this.pairedRows[selection.end]?.[selection.side] : this.rows[selection.end];
+    let args;
+    try {
+      if (!thread && this.prWholeFile) throw new Error("Esta vista de contexto no es un diff publicable. Abre una línea del diff del PR.");
+      const left = !row?.next;
+      args = prCommentRequest(pr, this.path, text, { line: left ? row?.old : row?.next, side: left ? "LEFT" : "RIGHT" }, thread);
+    } catch (error) { this.commentNotice = String(error.message); cx.notify(); return; }
+    this.commentBusy = true; this.commentNotice = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const current = await exec("gh", ["pr", "view", pr.url, "--json", "headRefOid,state"], { cwd: root, on });
+        if (current.code !== 0) throw new Error(current.stderr || "No se pudo verificar el PR.");
+        const state = JSON.parse(current.stdout);
+        if (state.state !== "OPEN" || (!thread && state.headRefOid !== pr.headRefOid))
+          throw new Error("El PR ha cambiado o está cerrado. Refresca antes de publicar.");
+        if (context !== this.contextKey() || selected !== this.selection)
+          throw new Error("El archivo seleccionado ha cambiado. Vuelve a intentarlo.");
+        const result = await exec("gh", args, { cwd: root, on });
+        if (result.code !== 0) throw new Error(`${result.stderr || "Publicación no confirmada."} Comprueba GitHub antes de reintentar.`);
+        if (selected === this.selection && context === this.contextKey()) {
+          this.commentInput.set_value("");
+          if (thread) {
+            let id;
+            try { id = JSON.parse(result.stdout).node_id; } catch { /* Refresh retrieves the ID. */ }
+            thread.comments.push({ id, author: "Tú", body: text });
+          } else {
+            try {
+              const created = JSON.parse(result.stdout);
+              const fresh = { id: created.node_id ?? String(created.id), replyId: created.id, line: created.line,
+                side: created.side, comments: [{ id: created.node_id, author: created.user?.login ?? "Tú", body: text }] };
+              this.diffPrThreads.push(fresh);
+              this.commentThread = fresh;
+            } catch { /* Published; a refresh can retrieve the thread. */ }
+          }
+          this.commentNotice = "Publicado en GitHub. Refresca PR Changes para actualizar comentarios y contadores.";
+          this.prepareCommentCode(this.commentThread);
+          const displayedThread = this.commentThread;
+          try {
+            const createdId = JSON.parse(result.stdout).node_id;
+            if (!createdId || !pr.id) throw new Error("Faltan identificadores");
+            const threads = await this.readPrThreads(pr, root, on);
+            const updated = threads.find(item => item.comments?.nodes?.some(comment => comment.id === createdId));
+            if (!updated) throw new Error("Hilo no encontrado");
+            if (selected === this.selection && context === this.contextKey() && this.commentThread === displayedThread) {
+              const refreshed = inlinePrThread(updated);
+              const index = this.diffPrThreads.findIndex(item => item === displayedThread || item.id === refreshed.id);
+              if (index >= 0) this.diffPrThreads[index] = refreshed;
+              else this.diffPrThreads.push(refreshed);
+              this.commentThread = refreshed;
+              this.prepareCommentCode(refreshed);
+            }
+          } catch { /* Publication succeeded; the existing notice asks for a refresh. */ }
+        }
+      } catch (error) {
+        if (selected === this.selection) this.commentNotice = `No se pudo confirmar la publicación: ${String(error.message)}`;
+      } finally { this.commentBusy = false; cx.notify(); }
+    });
+  }
+
   sendComment(cx, insertOnly = false) {
+    if (this.prEdit) return;
     const selection = this.commentSelection;
     const text = this.commentInput.value().trim();
     const candidates = this.commentAgents();
@@ -2628,16 +3300,18 @@ export default class Changes extends View {
     if (!target) {
       this.commentOpen = true;
       this.revealComposer = true;
-      this.commentNotice = candidates.length ? "Elige una sesión antes de continuar." : "No hay sesiones de OpenCode en este espacio.";
+      this.commentNotice = candidates.length ? "Elige una sesión antes de continuar." : "No hay agentes en este espacio.";
       cx.notify(); return;
     }
-    if (target.status !== "idle" && target.status !== "working") {
+    const coreStatus = commentCoreStatus(target.status);
+    if (!coreStatus) {
       this.commentNotice = "La sesión no está disponible para recibir mensajes."; cx.notify(); return;
     }
     let reference;
     try { reference = commentReference(selection, this.rows, this.pairedRows); }
     catch (error) { this.commentNotice = String(error?.message ?? error); cx.notify(); return; }
-    const message = `${reference}\n\n${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+    const threadText = this.commentThread ? `\n\nComentario del PR${this.commentThread.outdated ? " [OUTDATED; ubicación aproximada]" : ""}:\n${this.commentThread.comments.map(c => `${c.author}: ${c.body}`).join("\n\n")}` : "";
+    const message = `${reference}${threadText}\n\n${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
     if (message.length > 32000) { this.commentNotice = "El comentario y el fragmento superan el límite de 32000 caracteres."; cx.notify(); return; }
     if (insertOnly) {
       this.commentBusy = true;
@@ -2660,10 +3334,10 @@ export default class Changes extends View {
     this.commentBusy = true; this.commentNotice = null; cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = await exec("hc", ["send", "--if", target.status, target.address, message]);
+        const result = await exec("hc", ["send", "--if", coreStatus, target.address, message]);
         if (result.code !== 0) throw new Error(result.stderr || "No se pudo confirmar el envío; comprueba el chat antes de reintentar.");
-        this.commentInput.set_value(""); this.commentSelection = null; this.commentOpen = false; this.commentNotice = "Comentario enviado a OpenCode.";
-        run("agent.focus", { terminal: target.address });
+        this.commentInput.set_value(""); this.commentSelection = null; this.commentOpen = false; this.commentNotice = "Comentario enviado al agente.";
+        if (this.settings.comments.focus_agent_after_send) run("agent.focus", { terminal: target.address });
       } catch (e) { this.commentNotice = `Envío no confirmado: ${String(e?.message ?? e)} Comprueba el chat antes de reintentar.`; }
       finally { this.commentBusy = false; cx.notify(); }
     });
@@ -2672,11 +3346,60 @@ export default class Changes extends View {
   commentPanel(t) {
     const selection = this.commentSelection;
     const candidates = this.commentAgents();
-    const button = (id, label, click) => div().id(id).px(8).py(4).rounded(4).bg(t.raised).hover(s => s.bg(t.hover)).on_click((_e, cx) => click(cx)).child(label);
-    const panel = v_flex().id("diff-comment-composer").px(14).py(6).gap(5).flex_none().text_size(em(0.85))
-      .bg(t.surface).border_1().border_color(t.accent).rounded(6)
+    const hasText = Boolean(this.commentInput.value().trim());
+    const target = candidates.length === 1 ? candidates[0] : candidates.find(a => a.address === this.commentTarget);
+    const canSend = hasText && target && Boolean(commentCoreStatus(target.status));
+    const isPr = this.scope === "pr";
+    const button = (id, label, click, primary = false, disabled = false, tooltip = label) => div()
+      .id(id).h(25).px(9).flex_none().flex().items_center().rounded(4).border_1()
+      .border_color(primary && !disabled ? t.accent : t.border)
+      .bg(primary && !disabled ? t.accent : t.chrome)
+      .text_color(disabled ? t.dim : primary ? t.accent_foreground : t.muted)
+      .text_size(em(0.82)).tooltip(tooltip).accessibility_label(label)
+      .when(!disabled && !this.commentBusy, el => el.cursor_pointer().hover(s => s.bg(primary ? t.accent : t.hover).text_color(primary ? t.accent_foreground : t.foreground)))
+      .on_click((_e, cx) => { cx.stop_propagation(); if (!disabled && !this.commentBusy) click(cx); }).child(label);
+    const panel = v_flex().id("diff-comment-composer").w_full().max_w(880).flex_none().min_w(0).text_size(em(0.85))
+      .bg(t.background).border_1().border_color(t.input ?? t.border).rounded(6).overflow_hidden()
+      .on_size_change((size, cx) => {
+        const height = Math.ceil(size.height) + 12;
+        if (height > 0 && height !== this.composerHeight) { this.composerHeight = height; cx.notify(); }
+      })
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+    panel.child(h_flex().h(30).px(12).gap(8).items_center().flex_none().bg(t.chrome)
+      .border_b(1).border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(em(0.78)).text_color(t.muted)
+        .when(Boolean(codeFont()), el => el.font_family(codeFont()))
+        .child(commentLocation(selection, this.rows, this.pairedRows ?? [])))
+      .when(isPr, el => el.child(div().flex_none().text_size(em(0.75)).text_color(this.commentThread?.outdated ? t.blocked : t.dim)
+        .child(this.commentThread?.outdated ? "OUTDATED" : this.commentThread ? "Respuesta · PR" : "Nuevo · PR"))));
     if (selection) {
+      const editing = this.prEdit?.threadId === this.commentThread?.id && Boolean(this.prEdit);
+      const editable = editableLastComment(this.commentThread);
+      if (this.commentThread) {
+        const thread = this.commentThread;
+        const details = v_flex().id("inline-pr-details").w_full().min_w(0).flex_none().px(12).py(8).border_b(1).border_color(t.border).gap(5).text_size(12);
+        if (thread.outdated) details.child(div().text_color(t.blocked).whitespace_normal().child(`OUTDATED · ubicación aproximada, cerca de la línea original ${thread.originalLine}.`));
+        thread.comments.forEach((comment, index) => details.child(v_flex().w_full().min_w(0).flex_none().gap(3)
+          .when(index > 0, el => el.child(div().h(1).w_full().flex_none().my(5).bg(t.border)))
+          .child(h_flex().items_center().flex_wrap().gap(6)
+            .child(div().min_w(0).font_semibold().child(comment.author))
+            .when(Boolean(comment.id), el => {
+              const reaction = thumbsUp(comment);
+              return el.child(button(`inline-pr-like-${comment.id}`, `👍 ${reaction?.users?.totalCount ?? 0}`,
+                cx => this.prAction(cx, "reaction", thread, comment, true), reaction?.viewerHasReacted, editing,
+                reaction?.viewerHasReacted ? "Quitar mi 👍 en GitHub" : "Reaccionar con 👍 en GitHub"));
+            })
+            .when(comment === editable && !editing, el => el.child(this.icon(
+              `pr-edit-last-${comment.id}`, "pencil", "Editar mi último mensaje",
+              cx => {
+                this.prEdit = { threadId: thread.id, id: comment.id, body: comment.body };
+                this.prEditInput.set_value(comment.body); this.prEditInput.focus(); cx.notify();
+              }, t, false, this.commentBusy, 22))))
+          .child(div().id(`inline-pr-content-${thread.id}-${index}`).w_full().min_w(0)
+            .child(this.renderCommentBody(thread, comment, index, t)))));
+        panel.child(details);
+      }
+      if (editing) panel.child(div().px(12).font_semibold().child("Editando tu último mensaje · GitHub"));
       panel.child(div().id("diff-comment-input-size").w_full().flex_none()
         .on_size_change((size, cx) => {
           const height = Math.ceil(size.height);
@@ -2686,30 +3409,52 @@ export default class Changes extends View {
             cx.notify();
           }
         })
-        .child(Textarea.new(this.commentInput).w_full().text_size(em(1.1))));
-      if (candidates.length === 0) panel.child(div().text_color(t.ansi3).child("No hay sesiones de OpenCode en este espacio."));
-      if (candidates.length > 1) panel.child(v_flex().gap(3).child(div().child("Elige sesión de OpenCode:"))
-        .children(candidates.map(a => button(`comment-target-${a.address}`, `${a.address === this.commentTarget ? "●" : "○"} ${a.title || a.tab_name || a.address} (${a.address}, ${a.status})`, cx => { this.commentTarget = a.address; cx.notify(); }))));
-      panel.child(h_flex().gap(6)
-        .child(button("comment-send", this.commentBusy ? "Enviando…" : "Enviar (Enter)", cx => this.sendComment(cx)))
-        .child(button("comment-insert", "Insertar sin enviar", cx => this.sendComment(cx, true)))
-        .child(button("comment-clear", "Cerrar (Esc)", cx => { this.commentOpen = false; this.diffFocus.focus(); cx.notify(); })));
+        .child(Textarea.new(editing ? this.prEditInput : this.commentInput).w_full().min_h(76).px(12).py(10).border(0).bg(t.background).text_color(t.foreground).text_size(em(1))));
+      if (editing) {
+        panel.child(h_flex().px(10).py(7).gap(6)
+          .child(button("pr-edit-cancel", "Cancelar edición", cx => { this.prEdit = null; cx.notify(); }))
+          .child(button("pr-edit-save", "Guardar en GitHub", cx => this.savePrEdit(cx), true, !this.prEditInput.value().trim())));
+        if (this.commentNotice) panel.child(div().px(12).py(6).whitespace_normal().child(this.commentNotice));
+        return panel;
+      }
+      if (candidates.length > 1) panel.child(v_flex().px(12).pb(8).gap(3).child(div().text_size(em(0.8)).text_color(t.dim).child("Enviar a"))
+         .children(candidates.map(a => button(`comment-target-${a.address}`, `${a.address === this.commentTarget ? "●" : "○"} ${a.title || a.tab_name || a.address} (${a.address}, ${a.status})`, cx => { this.commentTarget = a.address; cx.notify(); }))));
+      const footer = h_flex().px(10).py(7).gap(6).items_center().flex_wrap().flex_none().bg(t.chrome).border_t(1).border_color(t.border);
+      footer.child(div().flex_1().min_w(0).truncate().text_size(em(0.75)).text_color(t.dim)
+        .child(this.commentBusy ? "Procesando…" : candidates.length ? "Shift+Enter · nueva línea" : "Sin agente disponible"));
+      footer.child(h_flex().gap(6).items_center().justify_end().flex_wrap()
+        .child(button("comment-clear", "Cancelar", cx => { this.commentOpen = false; this.diffFocus.focus(); cx.notify(); }, false, false, "Cerrar (Esc)"))
+        .child(button("comment-insert", "Insertar", cx => this.sendComment(cx, true), false, !canSend, "Insertar en el agente sin enviar"))
+        .when(isPr, el => el.child(button("comment-publish-pr", this.commentThread ? "Responder en PR" : "Comentar en PR",
+          cx => this.publishPrComment(cx), true, !hasText || !this.diffPrInfo || (!this.commentThread && this.prWholeFile),
+          this.commentThread ? "Publicar tu respuesta en GitHub" : "Crear un comentario en GitHub")))
+        .when(isPr && Boolean(this.commentThread), el => {
+          const thread = this.commentThread;
+          const canResolve = canResolveThread(thread);
+          return el.child(thread.isResolved
+            ? div().flex_none().text_color(t.ansi2).child("✓ Resuelto en GitHub")
+            : button("inline-thread-resolve", "Resolver hilo", cx => this.prAction(cx, "resolve", thread, null, true),
+              false, !canResolve, thread.viewerCanResolve === undefined ? "Refresca PR Changes para cargar los permisos del hilo"
+                : canResolve ? "Resolver hilo en GitHub" : "No tienes permiso para resolver este hilo"));
+        })
+        .child(button("comment-send", "⚡ Enviar al agente", cx => this.sendComment(cx), !isPr, !canSend, "Enviar al agente (Enter); incluye el hilo y tu texto")));
+      panel.child(footer);
     }
-    if (this.commentNotice) panel.child(div().text_color(t.muted).child(this.commentNotice));
+    if (this.commentNotice) panel.child(div().px(12).py(6).text_size(em(0.8)).text_color(t.muted).whitespace_normal().child(this.commentNotice));
     return panel;
   }
 
   splitRow(row, t, height, index) {
     const numberWidth = Math.ceil((this.diffNumberDigits || 3) * (this.diffCharWidth || em(0.6)));
     if (row.kind !== "pair")
-      return div().id(`diff-header-pair-${index}`)
+      return v_flex().id(`diff-header-pair-${index}`)
         .h(height)
         .px(12)
         .w_full()
         .bg(t.raised)
         .text_color(row.kind === "@" ? t.accent : t.dim)
-        .truncate()
-        .child(row.text);
+        .children(this.wrappedRow(row).map(segment =>
+          div().h(this.diffLineHeight).flex_none().whitespace_nowrap().child(row.text.slice(segment.start, segment.end))));
     const line = h_flex().id(`diff-hover-pair-${index}`).h(height).w_full()
       .hover((s) => s.bg(t.hover));
     for (const [side, entry] of [
@@ -2726,11 +3471,11 @@ export default class Changes extends View {
             else if (this.hoverLine?.index === index && this.hoverLine?.side === side) this.hoverLine = null;
             cx.notify();
           })
-          .flex_1()
+          .w(0).flex_1()
           .min_w(0)
           .h_full()
           .gap(2)
-          .items_center()
+          .items_start()
           .overflow_hidden()
           .when(side === "right", (el) => el.border_l(1).border_color(t.border))
           .when(changed, (el) => el.bg(color + "18"))
@@ -2759,10 +3504,7 @@ export default class Changes extends View {
               .tooltip(entry?.text || "")
               .child(
                 this.selectableCode(entry, side === "left" ? "old" : "new", t, color, index, true, side)
-                  .w(this.width || 300)
-                  .flex_none()
-                  .ml(-this.splitOffset)
-                  .whitespace_nowrap(),
+                  .w_full(),
               ),
           ),
       );
@@ -2773,7 +3515,9 @@ export default class Changes extends View {
   diffRow(row, t, height, index) {
     const numberWidth = Math.ceil((this.diffNumberDigits || 3) * (this.diffCharWidth || em(0.6)));
     if (row.kind === "@")
-      return div().id(`diff-header-${index}`).h(height).px(12).w_full().bg(t.raised).text_color(t.accent).child(row.text);
+      return v_flex().id(`diff-header-${index}`).h(height).px(12).w_full().bg(t.raised).text_color(t.accent)
+        .children(this.wrappedRow(row).map(segment =>
+          div().h(this.diffLineHeight).flex_none().whitespace_nowrap().child(row.text.slice(segment.start, segment.end))));
     const color = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.foreground;
     return h_flex()
       .id(`diff-hover-${index}`)
@@ -2785,7 +3529,7 @@ export default class Changes extends View {
       .h(height)
       .w_full()
       .gap(2)
-      .items_center()
+      .items_start()
       .when(row.kind === "+" || row.kind === "-", (el) => el.bg(color + "18"))
       .hover((s) => s.bg(t.hover))
       .child(this.commentMarker(index, false, "inline", t, height))
@@ -2809,28 +3553,37 @@ export default class Changes extends View {
       .child(
         this.selectableCode(row, row.next !== undefined ? "new" : "old", t, color, index, false, "inline")
           .flex_1()
-          .min_w(0)
-          .whitespace_nowrap(),
+          .min_w(0),
       );
   }
 
-  syntaxLine(row, side, t, fallback, range = null) {
+  syntaxLine(row, side, t, fallback, range = null, suppliedTokens = null, segment = null, searchRanges = []) {
     const number = side === "new" ? row?.next : row?.old;
-    const tokens = number === undefined ? null : this.syntaxTokens?.get(`${side}:${number}`);
+    const tokens = suppliedTokens ?? (number === undefined ? null : this.syntaxTokens?.get(`${side}:${number}`));
     const colors = { keyword: t.ansi5, string: t.ansi2, comment: t.muted, number: t.ansi3,
       literal: t.ansi3, function: t.ansi4, type: t.ansi6, property: t.ansi4, plain: fallback };
-    let offset = 0, column = 0;
+    let offset = 0, column = segment?.column ?? 0;
+    const tab = row?.text?.indexOf("\t", segment?.start ?? 0) ?? -1;
+    const expandTabs = tab >= 0 && tab < (segment?.end ?? Infinity);
+    const boundaries = [...(range ?? []), ...searchRanges.flatMap(match => [match.start, match.end])];
     const chunks = [];
     for (const token of tokens ?? [{ text: row?.text || " ", kind: "plain" }]) {
+      if (segment && offset >= segment.end) break;
       const end = offset + token.text.length;
-      const cuts = [offset, ...(range ?? []).filter(n => n > offset && n < end), end].sort((a, b) => a - b);
+      const start = Math.max(offset, segment?.start ?? 0);
+      const stop = Math.min(end, segment?.end ?? end);
+      if (stop <= start) { offset = end; continue; }
+      const cuts = boundaries.length
+        ? [start, ...new Set(boundaries.filter(n => n > start && n < stop).sort((a, b) => a - b)), stop]
+        : [start, stop];
       for (let i = 0; i < cuts.length - 1; i++) {
         const raw = token.text.slice(cuts[i] - offset, cuts[i + 1] - offset);
-        const text = raw.replace(/\t|[^\t]/gu, char => {
-          if (char !== "\t") { column++; return char; }
+        const text = expandTabs ? raw.replace(/\t|[^\t]/gu, char => {
+          if (char !== "\t") { column += cellWidth(char, column); return char; }
           const count = 4 - column % 4; column += count; return " ".repeat(count);
-        });
+        }) : raw;
         chunks.push(div().flex_none().whitespace_nowrap().text_color(colors[token.kind] ?? fallback)
+          .when(searchRanges.some(match => cuts[i] >= match.start && cuts[i] < match.end), el => el.bg(t.ansi3 + "80"))
           .when(Boolean(range && cuts[i] >= range[0] && cuts[i] < range[1]), el => el.bg(t.selection))
           .child(text));
       }

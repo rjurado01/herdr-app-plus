@@ -20,6 +20,8 @@ versión del repositorio solicitada y no publicar cambios sin autorización.
   commits y revisión de PR. Se puede instalar independientemente.
 - [`mods/tabs-autorun/`](mods/tabs-autorun/README.md): barra experimental con
   comandos por pestaña; **no se instala** con el entorno por defecto.
+- `mods/spaces-plus/`: copia del listado de espacios de Herdr con iconos en la
+  barra plegada; no recibe automáticamente actualizaciones del original.
 - [`setup/`](setup/README.md): plantilla de ajustes, atajos, tema y layout
   personal `nightfox-setup`.
 
@@ -71,7 +73,8 @@ versión del repositorio solicitada y no publicar cambios sin autorización.
 ### Instalar o actualizar el entorno completo
 
 1. Sigue primero los pasos de Changes Plus. No instales Tabs Autorun por defecto.
-2. Compara y copia los archivos de la [tabla de Setup](setup/README.md), salvo
+2. Compara e instala `mods/spaces-plus/` en `~/.config/herdr-app/mods/spaces-plus/`
+   y ejecuta `herdr-app check` sobre el destino. Después compara y copia los archivos de la [tabla de Setup](setup/README.md), salvo
    la plantilla opcional del mod. Crea archivos ausentes; para archivos
    existentes conserva claves, atajos y preferencias personales. Presenta los
    conflictos y pregunta antes de reemplazar cualquier valor diferente.

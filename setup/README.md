@@ -12,8 +12,13 @@ Los archivos versionados reproducen el aspecto y los ajustes personales:
 
 La instalación y actualización se delegan en un agente siguiendo la
 [receta principal](../README.md#receta-para-el-agente). No hay instalador ni
-servicio en segundo plano. El layout utiliza Changes Plus y componentes nativos
-de Herdr; no necesita Tab Host. La plantilla define Alt+G solo para este layout.
+servicio en segundo plano. El layout utiliza Changes Plus, Spaces Plus y componentes
+nativos de Herdr; no necesita Tab Host. Spaces Plus es una copia del mod `spaces`
+de Herdr: muestra los avatares o iconos de rama al plegar y no recibe
+automáticamente las actualizaciones del original. Hay que copiar `mods/spaces-plus/`
+a `~/.config/herdr-app/mods/spaces-plus/` antes de activar el layout y ejecutar
+`herdr-app check` sobre esa carpeta. La plantilla define Alt+F para plegar la
+barra lateral y Alt+G para Changes solo en este layout.
 
 Los ajustes son una plantilla: en una instalación existente el agente debe
 compararlos y conservar los valores personales; no reemplazarlos a ciegas.

@@ -61,6 +61,7 @@
     "shift-f2": "space.rename"
   },
   "layout:nightfox-setup": {
+    "alt-f": "spaces-plus.toggle-sidebar",
     "alt-g": "changes-plus.toggle"
   },
   "terminal": {

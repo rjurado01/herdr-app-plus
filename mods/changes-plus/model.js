@@ -176,7 +176,8 @@ export function commitFiles(numstat, nameStatus) {
     .split("\0")
     .filter(Boolean)
     .map((line) => {
-      const [add, del, path] = line.split("\t");
+      const [add, del, ...parts] = line.split("\t");
+      const path = parts.join("\t");
       const binary = add === "-";
       return {
         path,

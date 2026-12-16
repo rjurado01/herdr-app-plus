@@ -1,4 +1,4 @@
-// Fixed-height, windowed diff rows. Ordinary elements can receive drag events.
+// Variable-height, windowed diff rows. Ordinary elements receive drag events.
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 
@@ -6,13 +6,16 @@ export class DiffScroll {
   constructor() {
     this.top = 0;
     this.height = 0;
+    this.width = 0;
     this.thumbDrag = null;
   }
 
   view(items, rowHeight, draw, t, onRelease, onHorizontal) {
     const offsets = [0];
     for (const item of items) offsets.push(offsets[offsets.length - 1] + (item.height || rowHeight));
-    const total = offsets[offsets.length - 1];
+    // Leave enough scrollable space to reveal the final rows if the measured
+    // viewport extends beyond the area actually visible above the footer.
+    const total = offsets[offsets.length - 1] + (items.length ? rowHeight * 3 : 0);
     const max = Math.max(0, total - this.height);
     this.top = Math.max(0, Math.min(this.top, max));
     let start = 0;
@@ -28,7 +31,11 @@ export class DiffScroll {
     const thumbTop = max ? this.top / max * travel : 0;
     return div().id("better-diff-scroll").relative().flex_1().min_h(0).w_full().overflow_hidden()
       .on_size_change((size, cx) => {
-        if (this.height !== size.height) { this.height = size.height; cx.notify(); }
+        if (this.height !== size.height || this.width !== size.width) {
+          this.height = size.height;
+          this.width = size.width;
+          cx.notify();
+        }
       })
       .on_scroll_wheel((event, cx) => {
         const horizontal = event.delta.x || (event.modifiers?.shift ? event.delta.y : 0);
